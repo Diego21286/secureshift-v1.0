@@ -1,0 +1,72 @@
+CREATE TABLE IF NOT EXISTS usuarios (
+  id BIGSERIAL PRIMARY KEY,
+  nombre VARCHAR(120) NOT NULL,
+  email VARCHAR(180) UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  rol VARCHAR(20) NOT NULL CHECK (rol IN ('admin', 'supervisor', 'guardia')),
+  telefono VARCHAR(40),
+  activo BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS clientes (
+  id BIGSERIAL PRIMARY KEY,
+  nombre VARCHAR(160) NOT NULL,
+  rut VARCHAR(40),
+  telefono VARCHAR(50),
+  email VARCHAR(180),
+  activo BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS servicios (
+  id BIGSERIAL PRIMARY KEY,
+  cliente_id BIGINT NOT NULL REFERENCES clientes(id) ON DELETE RESTRICT,
+  nombre VARCHAR(160) NOT NULL,
+  direccion TEXT NOT NULL,
+  latitud NUMERIC(10,7),
+  longitud NUMERIC(10,7),
+  radio_metros INTEGER NOT NULL DEFAULT 150 CHECK (radio_metros BETWEEN 20 AND 5000),
+  consignas TEXT,
+  activo BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS turnos (
+  id BIGSERIAL PRIMARY KEY,
+  servicio_id BIGINT NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
+  nombre VARCHAR(100) NOT NULL,
+  hora_inicio TIME NOT NULL,
+  hora_fin TIME NOT NULL,
+  activo BOOLEAN NOT NULL DEFAULT TRUE
+);
+
+CREATE TABLE IF NOT EXISTS asignaciones (
+  id BIGSERIAL PRIMARY KEY,
+  usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  servicio_id BIGINT NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
+  turno_id BIGINT NOT NULL REFERENCES turnos(id) ON DELETE CASCADE,
+  fecha DATE NOT NULL,
+  estado VARCHAR(20) NOT NULL DEFAULT 'asignado'
+    CHECK (estado IN ('asignado', 'en_servicio', 'finalizado', 'ausente', 'cancelado')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (usuario_id, turno_id, fecha)
+);
+
+CREATE TABLE IF NOT EXISTS marcajes (
+  id BIGSERIAL PRIMARY KEY,
+  asignacion_id BIGINT NOT NULL REFERENCES asignaciones(id) ON DELETE CASCADE,
+  usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  tipo VARCHAR(20) NOT NULL CHECK (tipo IN ('entrada', 'salida')),
+  latitud NUMERIC(10,7) NOT NULL,
+  longitud NUMERIC(10,7) NOT NULL,
+  precision_metros NUMERIC(10,2),
+  distancia_servicio_metros NUMERIC(12,2),
+  dentro_radio BOOLEAN NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_asignaciones_fecha ON asignaciones(fecha);
+CREATE INDEX IF NOT EXISTS idx_asignaciones_usuario_fecha ON asignaciones(usuario_id, fecha);
+CREATE INDEX IF NOT EXISTS idx_marcajes_usuario_created ON marcajes(usuario_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);

@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: secureshift-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: secureshift
+      POSTGRES_USER: secureshift
+      POSTGRES_PASSWORD: secureshift_dev
+    ports:
+      - "5434:5432"
+    volumes:
+      - secureshift_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U secureshift -d secureshift"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  secureshift_pgdata:
