@@ -34,6 +34,12 @@ export const api = {
 
   servicios: () => request('/servicios'),
 
+  crearServicio: (payload) =>
+    request('/servicios', { method: 'POST', body: JSON.stringify(payload) }),
+
+  actualizarServicio: (id, payload) =>
+    request(`/servicios/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
   asignacionActual: () => request('/guardia/asignacion-actual'),
 
   crearMarcaje: (payload) =>

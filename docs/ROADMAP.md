@@ -3,7 +3,7 @@
 ## v1.1
 - CRUD de personal. ✅
 - CRUD de clientes. ✅
-- CRUD de servicios.
+- CRUD de servicios. ✅
 - Calendario semanal de turnos.
 - Asignaciones desde el panel.
 
