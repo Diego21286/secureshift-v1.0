@@ -50,5 +50,13 @@ export const api = {
     request('/personal', { method: 'POST', body: JSON.stringify(payload) }),
 
   actualizarEmpleado: (id, payload) =>
-    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
+    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  clientes: () => request('/clientes'),
+
+  crearCliente: (payload) =>
+    request('/clientes', { method: 'POST', body: JSON.stringify(payload) }),
+
+  actualizarCliente: (id, payload) =>
+    request(`/clientes/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
 };

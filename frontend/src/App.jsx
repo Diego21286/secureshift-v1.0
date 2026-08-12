@@ -6,6 +6,7 @@ import AdminDashboard from './pages/AdminDashboard';
 import Servicios from './pages/Servicios';
 import Guardia from './pages/Guardia';
 import Personal from './pages/Personal';
+import Clientes from './pages/Clientes';
 
 function HomeRedirect() {
   const { usuario } = useAuth();
@@ -34,6 +35,15 @@ export default function App() {
         element={
           <ProtectedRoute roles={['admin', 'supervisor']}>
             <Personal />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/admin/clientes"
+        element={
+          <ProtectedRoute roles={['admin', 'supervisor']}>
+            <Clientes />
           </ProtectedRoute>
         }
       />

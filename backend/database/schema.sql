@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS clientes (
   rut VARCHAR(40),
   telefono VARCHAR(50),
   email VARCHAR(180),
+  direccion TEXT,
+  contacto VARCHAR(120),
+  observaciones TEXT,
   activo BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -73,3 +76,5 @@ CREATE INDEX IF NOT EXISTS idx_marcajes_usuario_created ON marcajes(usuario_id, 
 CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique ON usuarios(documento) WHERE documento IS NOT NULL AND documento <> '';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_rut_unique ON clientes(rut) WHERE rut IS NOT NULL AND rut <> '';

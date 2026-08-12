@@ -8,7 +8,8 @@
     "db:init": "node src/seed/initDb.js",
     "seed": "node src/seed/seed.js",
     "check": "node --check src/server.js",
-    "migrate:personal": "node src/seed/migratePersonal.js"
+    "migrate:personal": "node src/seed/migratePersonal.js",
+    "migrate:clientes": "node src/seed/migrateClientes.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
