@@ -12,6 +12,7 @@ const dashboardRoutes = require('./routes/dashboardRoutes');
 const serviciosRoutes = require('./routes/serviciosRoutes');
 const guardiaRoutes = require('./routes/guardiaRoutes');
 const marcajesRoutes = require('./routes/marcajesRoutes');
+const personalRoutes = require('./routes/personalRoutes');
 
 const app = express();
 const PORT = Number(process.env.PORT || 4400);
@@ -51,6 +52,7 @@ app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/servicios', serviciosRoutes);
 app.use('/api/guardia', guardiaRoutes);
 app.use('/api/marcajes', marcajesRoutes);
+app.use('/api/personal', personalRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Ruta no encontrada' });

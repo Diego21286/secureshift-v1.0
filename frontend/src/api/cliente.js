@@ -42,5 +42,13 @@ export const api = {
       body: JSON.stringify(payload)
     }),
 
-  misMarcajes: () => request('/marcajes/mios')
+  misMarcajes: () => request('/marcajes/mios'),
+
+  personal: () => request('/personal'),
+
+  crearEmpleado: (payload) =>
+    request('/personal', { method: 'POST', body: JSON.stringify(payload) }),
+
+  actualizarEmpleado: (id, payload) =>
+    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
 };

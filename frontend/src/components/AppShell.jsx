@@ -24,6 +24,7 @@ export default function AppShell({ children }) {
       {usuario?.rol !== 'guardia' ? (
         <nav className="admin-nav">
           <NavLink to="/admin">Dashboard</NavLink>
+          <NavLink to="/admin/personal">Personal</NavLink>
           <NavLink to="/admin/servicios">Servicios</NavLink>
         </nav>
       ) : (

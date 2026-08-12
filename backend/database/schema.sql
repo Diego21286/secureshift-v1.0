@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS usuarios (
   password_hash TEXT NOT NULL,
   rol VARCHAR(20) NOT NULL CHECK (rol IN ('admin', 'supervisor', 'guardia')),
   telefono VARCHAR(40),
+  documento VARCHAR(30),
   activo BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -70,3 +71,5 @@ CREATE INDEX IF NOT EXISTS idx_asignaciones_fecha ON asignaciones(fecha);
 CREATE INDEX IF NOT EXISTS idx_asignaciones_usuario_fecha ON asignaciones(usuario_id, fecha);
 CREATE INDEX IF NOT EXISTS idx_marcajes_usuario_created ON marcajes(usuario_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique ON usuarios(documento) WHERE documento IS NOT NULL AND documento <> '';

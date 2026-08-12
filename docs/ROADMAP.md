@@ -1,7 +1,7 @@
 # SecureShift Roadmap
 
 ## v1.1
-- CRUD de personal.
+- CRUD de personal. ✅
 - CRUD de clientes y servicios.
 - Calendario semanal de turnos.
 - Asignaciones desde el panel.
