@@ -4,6 +4,7 @@
 - CRUD de personal. ✅
 - CRUD de clientes. ✅
 - CRUD de servicios. ✅
+- Configuración de turnos por servicio. ✅
 - Calendario semanal de turnos.
 - Asignaciones desde el panel.
 
@@ -26,3 +27,5 @@
 - Auditoría.
 - PWA offline.
 - Dashboard avanzado.
+
+- Novedades e incidencias con GPS, foto y flujo de revisión. ✅

@@ -1,0 +1,35 @@
+--- a/backend/src/controllers/turnosController.js
++++ b/backend/src/controllers/turnosController.js
+@@ -65,8 +65,8 @@
+         t.id,
+         t.servicio_id,
+         t.nombre,
+-        TO_CHAR(t.hora_inicio, 'HH24:MI') AS hora_inicio,
+-        TO_CHAR(t.hora_fin, 'HH24:MI') AS hora_fin,
++        LEFT(t.hora_inicio::text, 5) AS hora_inicio,
++        LEFT(t.hora_fin::text, 5) AS hora_fin,
+         t.activo,
+         s.nombre AS servicio,
+         s.activo AS servicio_activo,
+@@ -122,8 +122,8 @@
+         id,
+         servicio_id,
+         nombre,
+-        TO_CHAR(hora_inicio, 'HH24:MI') AS hora_inicio,
+-        TO_CHAR(hora_fin, 'HH24:MI') AS hora_fin,
++        LEFT(hora_inicio::text, 5) AS hora_inicio,
++        LEFT(hora_fin::text, 5) AS hora_fin,
+         activo
+       `,
+       [datos.servicio_id, datos.nombre, datos.hora_inicio, datos.hora_fin, datos.activo]
+@@ -202,8 +202,8 @@
+         id,
+         servicio_id,
+         nombre,
+-        TO_CHAR(hora_inicio, 'HH24:MI') AS hora_inicio,
+-        TO_CHAR(hora_fin, 'HH24:MI') AS hora_fin,
++        LEFT(hora_inicio::text, 5) AS hora_inicio,
++        LEFT(hora_fin::text, 5) AS hora_fin,
+         activo
+       `,
+       [datos.servicio_id, datos.nombre, datos.hora_inicio, datos.hora_fin, datos.activo, id]

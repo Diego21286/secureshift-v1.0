@@ -1,0 +1,424 @@
+diff -ruN '--exclude=.git' a/backend/src/controllers/guardiaController.js b/backend/src/controllers/guardiaController.js
+--- a/backend/src/controllers/guardiaController.js	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/src/controllers/guardiaController.js	2026-08-13 18:27:22.472065501 +0000
+@@ -4,9 +4,14 @@
+   try {
+     const result = await pool.query(
+       `
++      WITH ahora AS (
++        SELECT
++          CURRENT_DATE AS hoy,
++          CURRENT_TIME AS hora_actual
++      )
+       SELECT
+         a.id AS asignacion_id,
+-        a.fecha,
++        a.fecha::text AS fecha,
+         a.estado,
+         s.id AS servicio_id,
+         s.nombre AS servicio,
+@@ -16,8 +21,9 @@
+         s.radio_metros,
+         s.consignas,
+         t.nombre AS turno,
+-        t.hora_inicio,
+-        t.hora_fin,
++        LEFT(t.hora_inicio::text, 5) AS hora_inicio,
++        LEFT(t.hora_fin::text, 5) AS hora_fin,
++        (t.hora_fin <= t.hora_inicio) AS cruza_medianoche,
+         c.nombre AS cliente,
+         (
+           SELECT m.tipo
+@@ -30,10 +36,28 @@
+       JOIN servicios s ON s.id = a.servicio_id
+       JOIN turnos t ON t.id = a.turno_id
+       JOIN clientes c ON c.id = s.cliente_id
++      CROSS JOIN ahora x
+       WHERE a.usuario_id = $1
+-        AND a.fecha = CURRENT_DATE
+-        AND a.estado <> 'cancelado'
+-      ORDER BY t.hora_inicio
++        AND a.estado NOT IN ('cancelado', 'ausente', 'finalizado')
++        AND (
++          a.fecha = x.hoy
++          OR (
++            a.fecha = x.hoy - 1
++            AND t.hora_fin <= t.hora_inicio
++            AND x.hora_actual < t.hora_fin
++          )
++        )
++      ORDER BY
++        CASE
++          WHEN a.fecha = x.hoy - 1 THEN 0
++          WHEN x.hora_actual BETWEEN t.hora_inicio AND
++            CASE
++              WHEN t.hora_fin > t.hora_inicio THEN t.hora_fin
++              ELSE TIME '23:59:59'
++            END THEN 1
++          ELSE 2
++        END,
++        t.hora_inicio
+       LIMIT 1
+       `,
+       [req.user.id]
+@@ -45,4 +69,40 @@
+   }
+ }
+ 
+-module.exports = { asignacionActual };
++async function misAsignaciones(req, res, next) {
++  try {
++    const result = await pool.query(
++      `
++      SELECT
++        a.id AS asignacion_id,
++        a.fecha::text AS fecha,
++        a.estado,
++        s.id AS servicio_id,
++        s.nombre AS servicio,
++        s.direccion,
++        s.radio_metros,
++        s.consignas,
++        c.nombre AS cliente,
++        t.nombre AS turno,
++        LEFT(t.hora_inicio::text, 5) AS hora_inicio,
++        LEFT(t.hora_fin::text, 5) AS hora_fin,
++        (t.hora_fin <= t.hora_inicio) AS cruza_medianoche
++      FROM asignaciones a
++      JOIN servicios s ON s.id = a.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      JOIN turnos t ON t.id = a.turno_id
++      WHERE a.usuario_id = $1
++        AND a.fecha BETWEEN CURRENT_DATE AND CURRENT_DATE + 14
++        AND a.estado NOT IN ('cancelado')
++      ORDER BY a.fecha ASC, t.hora_inicio ASC
++      `,
++      [req.user.id]
++    );
++
++    return res.json(result.rows);
++  } catch (error) {
++    next(error);
++  }
++}
++
++module.exports = { asignacionActual, misAsignaciones };
+diff -ruN '--exclude=.git' a/backend/src/controllers/marcajesController.js b/backend/src/controllers/marcajesController.js
+--- a/backend/src/controllers/marcajesController.js	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/src/controllers/marcajesController.js	2026-08-13 18:27:22.472619972 +0000
+@@ -26,12 +26,22 @@
+         s.latitud,
+         s.longitud,
+         s.radio_metros,
+-        s.nombre AS servicio
++        s.nombre AS servicio,
++        t.hora_inicio,
++        t.hora_fin
+       FROM asignaciones a
+       JOIN servicios s ON s.id = a.servicio_id
++      JOIN turnos t ON t.id = a.turno_id
+       WHERE a.id = $1
+         AND a.usuario_id = $2
+-        AND a.fecha = CURRENT_DATE
++        AND (
++          a.fecha = CURRENT_DATE
++          OR (
++            a.fecha = CURRENT_DATE - 1
++            AND t.hora_fin <= t.hora_inicio
++            AND CURRENT_TIME < t.hora_fin
++          )
++        )
+       FOR UPDATE
+       `,
+       [datos.asignacionId, req.user.id]
+@@ -41,7 +51,7 @@
+ 
+     if (!asignacion) {
+       await client.query('ROLLBACK');
+-      return res.status(404).json({ error: 'Asignación de hoy no encontrada' });
++      return res.status(404).json({ error: 'Asignación operativa no encontrada para hoy' });
+     }
+ 
+     if (asignacion.latitud == null || asignacion.longitud == null) {
+diff -ruN '--exclude=.git' a/backend/src/routes/guardiaRoutes.js b/backend/src/routes/guardiaRoutes.js
+--- a/backend/src/routes/guardiaRoutes.js	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/src/routes/guardiaRoutes.js	2026-08-13 18:27:22.472302987 +0000
+@@ -1,7 +1,11 @@
+ const router = require('express').Router();
+-const { asignacionActual } = require('../controllers/guardiaController');
++const {
++  asignacionActual,
++  misAsignaciones
++} = require('../controllers/guardiaController');
+ const { auth, rolesPermitidos } = require('../middleware/auth');
+ 
+ router.get('/asignacion-actual', auth, rolesPermitidos('guardia'), asignacionActual);
++router.get('/mis-asignaciones', auth, rolesPermitidos('guardia'), misAsignaciones);
+ 
+ module.exports = router;
+diff -ruN '--exclude=.git' a/frontend/src/api/cliente.js b/frontend/src/api/cliente.js
+--- a/frontend/src/api/cliente.js	2026-08-13 18:09:47.882578188 +0000
++++ b/frontend/src/api/cliente.js	2026-08-13 18:27:22.472881831 +0000
+@@ -51,6 +51,8 @@
+ 
+   asignacionActual: () => request('/guardia/asignacion-actual'),
+ 
++  misAsignaciones: () => request('/guardia/mis-asignaciones'),
++
+   crearMarcaje: (payload) =>
+     request('/marcajes', {
+       method: 'POST',
+diff -ruN '--exclude=.git' a/frontend/src/pages/Guardia.jsx b/frontend/src/pages/Guardia.jsx
+--- a/frontend/src/pages/Guardia.jsx	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/src/pages/Guardia.jsx	2026-08-13 18:27:22.473263436 +0000
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from 'react';
++import { useEffect, useMemo, useState } from 'react';
+ import AppShell from '../components/AppShell';
+ import { api } from '../api/cliente';
+ 
+@@ -26,8 +26,33 @@
+   });
+ }
+ 
++function hoyLocal() {
++  const fecha = new Date();
++  const y = fecha.getFullYear();
++  const m = String(fecha.getMonth() + 1).padStart(2, '0');
++  const d = String(fecha.getDate()).padStart(2, '0');
++  return `${y}-${m}-${d}`;
++}
++
++function fechaBonita(valor) {
++  return new Date(`${valor}T12:00:00`).toLocaleDateString('es-UY', {
++    weekday: 'long',
++    day: '2-digit',
++    month: 'long'
++  });
++}
++
++const estadoTexto = {
++  asignado: 'Planificado',
++  en_servicio: 'En servicio',
++  finalizado: 'Finalizado',
++  ausente: 'Ausente',
++  cancelado: 'Cancelado'
++};
++
+ export default function Guardia() {
+   const [asignacion, setAsignacion] = useState(null);
++  const [agenda, setAgenda] = useState([]);
+   const [marcajes, setMarcajes] = useState([]);
+   const [mensaje, setMensaje] = useState('');
+   const [error, setError] = useState('');
+@@ -35,11 +60,15 @@
+ 
+   async function cargar() {
+     try {
+-      const [a, m] = await Promise.all([
++      setError('');
++      const [a, proximas, m] = await Promise.all([
+         api.asignacionActual(),
++        api.misAsignaciones(),
+         api.misMarcajes()
+       ]);
++
+       setAsignacion(a);
++      setAgenda(proximas);
+       setMarcajes(m);
+     } catch (err) {
+       setError(err.message);
+@@ -78,24 +107,36 @@
+   const ultimo = asignacion?.ultimo_marcaje;
+   const puedeEntrada = !ultimo || ultimo === 'salida';
+   const puedeSalida = ultimo === 'entrada';
++  const hoy = hoyLocal();
++
++  const agendaAgrupada = useMemo(() => {
++    return agenda.reduce((acc, item) => {
++      if (!acc[item.fecha]) acc[item.fecha] = [];
++      acc[item.fecha].push(item);
++      return acc;
++    }, {});
++  }, [agenda]);
+ 
+   return (
+     <AppShell>
+       <section className="guard-hero">
+         <div className="eyebrow">MI SERVICIO DE HOY</div>
+-        <h1>{asignacion?.servicio || 'Sin servicio asignado'}</h1>
++        <h1>{asignacion?.servicio || 'Sin servicio para hoy'}</h1>
+ 
+-        {asignacion && (
++        {asignacion ? (
+           <>
+             <p>{asignacion.cliente}</p>
+             <p>{asignacion.direccion}</p>
+             <div className="shift-box">
+               <span>{asignacion.turno}</span>
+               <strong>
+-                {String(asignacion.hora_inicio).slice(0, 5)} — {String(asignacion.hora_fin).slice(0, 5)}
++                {asignacion.hora_inicio} — {asignacion.hora_fin}
++                {asignacion.cruza_medianoche ? ' (+1 día)' : ''}
+               </strong>
+             </div>
+           </>
++        ) : (
++          <p>Revisá abajo tus próximos servicios programados.</p>
+         )}
+       </section>
+ 
+@@ -135,12 +176,56 @@
+           <section className="panel">
+             <div className="eyebrow">CONSIGNAS</div>
+             <h2>Indicaciones del puesto</h2>
+-            <p>{asignacion.consignas}</p>
++            <p>{asignacion.consignas || 'Sin consignas cargadas para este puesto.'}</p>
+           </section>
+         </>
+       )}
+ 
+       <section className="panel">
++        <div className="guard-agenda-head">
++          <div>
++            <div className="eyebrow">MI AGENDA</div>
++            <h2>Próximos servicios</h2>
++          </div>
++          <span className="pill">{agenda.length} asignación{agenda.length === 1 ? '' : 'es'}</span>
++        </div>
++
++        {agenda.length === 0 ? (
++          <p className="muted">No tenés servicios programados para los próximos 14 días.</p>
++        ) : (
++          <div className="guard-agenda">
++            {Object.entries(agendaAgrupada).map(([fecha, items]) => (
++              <section className="guard-agenda-day" key={fecha}>
++                <header>
++                  <strong>{fecha === hoy ? 'Hoy' : fechaBonita(fecha)}</strong>
++                  <span>{items.length} servicio{items.length === 1 ? '' : 's'}</span>
++                </header>
++
++                {items.map((item) => (
++                  <article className="guard-agenda-card" key={item.asignacion_id}>
++                    <div className="guard-agenda-time">
++                      <strong>{item.hora_inicio} → {item.hora_fin}</strong>
++                      {item.cruza_medianoche && <small>Finaliza al día siguiente</small>}
++                    </div>
++
++                    <div className="guard-agenda-main">
++                      <strong>{item.servicio}</strong>
++                      <span>{item.cliente}</span>
++                      <small>{item.direccion || 'Sin dirección cargada'} · {item.turno}</small>
++                    </div>
++
++                    <span className={`pill status-${item.estado}`}>
++                      {estadoTexto[item.estado] || item.estado}
++                    </span>
++                  </article>
++                ))}
++              </section>
++            ))}
++          </div>
++        )}
++      </section>
++
++      <section className="panel">
+         <div className="eyebrow">HISTORIAL</div>
+         <h2>Mis últimos marcajes</h2>
+ 
+diff -ruN '--exclude=.git' a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+--- a/frontend/src/styles/index.css	2026-08-13 18:09:47.887446182 +0000
++++ b/frontend/src/styles/index.css	2026-08-13 18:27:22.473500533 +0000
+@@ -498,3 +498,92 @@
+   .assignment-main{grid-column:auto}
+   .assignment-card>.btn,.assignment-locked{justify-self:stretch;text-align:center}
+ }
++
++
++/* Agenda del Guardia */
++.guard-agenda-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 1rem;
++  margin-bottom: 1rem;
++}
++
++.guard-agenda {
++  display: grid;
++  gap: 1rem;
++}
++
++.guard-agenda-day {
++  border: 1px solid #ece7e0;
++  border-radius: 16px;
++  overflow: hidden;
++}
++
++.guard-agenda-day > header {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 1rem;
++  padding: .8rem 1rem;
++  background: #f8f4ed;
++  text-transform: capitalize;
++}
++
++.guard-agenda-day > header span {
++  color: #7c8582;
++  font-size: .82rem;
++  font-weight: 700;
++}
++
++.guard-agenda-card {
++  display: grid;
++  grid-template-columns: 145px minmax(0, 1fr) auto;
++  align-items: center;
++  gap: 1rem;
++  padding: 1rem;
++  border-top: 1px solid #eee9e3;
++}
++
++.guard-agenda-day .guard-agenda-card:nth-child(2) {
++  border-top: 0;
++}
++
++.guard-agenda-time {
++  display: grid;
++  gap: .15rem;
++}
++
++.guard-agenda-time strong {
++  color: #123f33;
++}
++
++.guard-agenda-time small,
++.guard-agenda-main small {
++  color: #7c8582;
++}
++
++.guard-agenda-main {
++  display: grid;
++  gap: .2rem;
++  min-width: 0;
++}
++
++.guard-agenda-main > span {
++  color: #586761;
++  font-weight: 700;
++}
++
++.guard-agenda-main small {
++  overflow-wrap: anywhere;
++}
++
++@media (max-width: 680px) {
++  .guard-agenda-card {
++    grid-template-columns: 1fr;
++  }
++
++  .guard-agenda-card > .pill {
++    justify-self: start;
++  }
++}

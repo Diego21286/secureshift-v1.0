@@ -78,3 +78,33 @@ CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique ON usuarios(documento) WHERE documento IS NOT NULL AND documento <> '';
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_rut_unique ON clientes(rut) WHERE rut IS NOT NULL AND rut <> '';
+
+
+CREATE TABLE IF NOT EXISTS incidencias (
+  id BIGSERIAL PRIMARY KEY,
+  asignacion_id BIGINT NOT NULL REFERENCES asignaciones(id) ON DELETE CASCADE,
+  usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
+  servicio_id BIGINT NOT NULL REFERENCES servicios(id) ON DELETE RESTRICT,
+  tipo VARCHAR(20) NOT NULL
+    CHECK (tipo IN ('novedad', 'incidente', 'emergencia')),
+  descripcion TEXT NOT NULL,
+  latitud NUMERIC(10,7),
+  longitud NUMERIC(10,7),
+  precision_metros NUMERIC(10,2),
+  foto_path TEXT,
+  estado VARCHAR(20) NOT NULL DEFAULT 'pendiente'
+    CHECK (estado IN ('pendiente', 'en_revision', 'resuelto')),
+  comentario_revision TEXT,
+  revisado_por BIGINT REFERENCES usuarios(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_incidencias_estado_created
+  ON incidencias(estado, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_incidencias_usuario_created
+  ON incidencias(usuario_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_incidencias_servicio_created
+  ON incidencias(servicio_id, created_at DESC);

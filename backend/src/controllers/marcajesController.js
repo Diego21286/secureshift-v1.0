@@ -26,12 +26,22 @@ async function crear(req, res, next) {
         s.latitud,
         s.longitud,
         s.radio_metros,
-        s.nombre AS servicio
+        s.nombre AS servicio,
+        t.hora_inicio,
+        t.hora_fin
       FROM asignaciones a
       JOIN servicios s ON s.id = a.servicio_id
+      JOIN turnos t ON t.id = a.turno_id
       WHERE a.id = $1
         AND a.usuario_id = $2
-        AND a.fecha = CURRENT_DATE
+        AND (
+          a.fecha = CURRENT_DATE
+          OR (
+            a.fecha = CURRENT_DATE - 1
+            AND t.hora_fin <= t.hora_inicio
+            AND CURRENT_TIME < t.hora_fin
+          )
+        )
       FOR UPDATE
       `,
       [datos.asignacionId, req.user.id]
@@ -41,7 +51,7 @@ async function crear(req, res, next) {
 
     if (!asignacion) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Asignación de hoy no encontrada' });
+      return res.status(404).json({ error: 'Asignación operativa no encontrada para hoy' });
     }
 
     if (asignacion.latitud == null || asignacion.longitud == null) {

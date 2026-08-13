@@ -1,0 +1,380 @@
+diff --git a/backend/src/controllers/clientesController.js b/backend/src/controllers/clientesController.js
+new file mode 100644
+index 0000000..5da005f
+--- /dev/null
++++ b/backend/src/controllers/clientesController.js
+@@ -0,0 +1,144 @@
++const { z } = require('zod');
++const pool = require('../config/db');
++
++const clienteSchema = z.object({
++  nombre: z.string().trim().min(2).max(160),
++  rut: z.string().trim().max(40).optional().or(z.literal('')),
++  telefono: z.string().trim().max(50).optional().or(z.literal('')),
++  email: z.union([z.string().trim().email().max(180), z.literal('')]).optional(),
++  direccion: z.string().trim().max(500).optional().or(z.literal('')),
++  contacto: z.string().trim().max(120).optional().or(z.literal('')),
++  observaciones: z.string().trim().max(2000).optional().or(z.literal('')),
++  activo: z.boolean().default(true)
++});
++
++function optional(value) {
++  const clean = String(value || '').trim();
++  return clean || null;
++}
++
++async function listar(req, res, next) {
++  try {
++    const result = await pool.query(`
++      SELECT
++        c.id,
++        c.nombre,
++        c.rut,
++        c.telefono,
++        c.email,
++        c.direccion,
++        c.contacto,
++        c.observaciones,
++        c.activo,
++        c.created_at,
++        COUNT(s.id)::int AS servicios_total,
++        COUNT(s.id) FILTER (WHERE s.activo = TRUE)::int AS servicios_activos
++      FROM clientes c
++      LEFT JOIN servicios s ON s.cliente_id = c.id
++      GROUP BY c.id
++      ORDER BY c.activo DESC, c.nombre ASC
++    `);
++
++    return res.json(result.rows);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function crear(req, res, next) {
++  try {
++    const datos = clienteSchema.parse(req.body);
++
++    const result = await pool.query(
++      `
++      INSERT INTO clientes (
++        nombre, rut, telefono, email, direccion, contacto, observaciones, activo
++      )
++      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
++      RETURNING *
++      `,
++      [
++        datos.nombre,
++        optional(datos.rut),
++        optional(datos.telefono),
++        optional(datos.email)?.toLowerCase() || null,
++        optional(datos.direccion),
++        optional(datos.contacto),
++        optional(datos.observaciones),
++        datos.activo
++      ]
++    );
++
++    return res.status(201).json(result.rows[0]);
++  } catch (error) {
++    if (error.code === '23505') {
++      return res.status(409).json({ error: 'Ya existe un cliente con ese RUT' });
++    }
++    next(error);
++  }
++}
++
++async function actualizar(req, res, next) {
++  try {
++    const id = Number(req.params.id);
++    if (!Number.isInteger(id) || id <= 0) {
++      return res.status(400).json({ error: 'Cliente inválido' });
++    }
++
++    const datos = clienteSchema.parse(req.body);
++
++    if (!datos.activo) {
++      const activos = await pool.query(
++        `SELECT COUNT(*)::int AS total FROM servicios WHERE cliente_id = $1 AND activo = TRUE`,
++        [id]
++      );
++
++      if (activos.rows[0].total > 0) {
++        return res.status(400).json({
++          error: `No podés desactivar este cliente mientras tenga ${activos.rows[0].total} servicio(s) activo(s)`
++        });
++      }
++    }
++
++    const result = await pool.query(
++      `
++      UPDATE clientes
++      SET
++        nombre = $1,
++        rut = $2,
++        telefono = $3,
++        email = $4,
++        direccion = $5,
++        contacto = $6,
++        observaciones = $7,
++        activo = $8
++      WHERE id = $9
++      RETURNING *
++      `,
++      [
++        datos.nombre,
++        optional(datos.rut),
++        optional(datos.telefono),
++        optional(datos.email)?.toLowerCase() || null,
++        optional(datos.direccion),
++        optional(datos.contacto),
++        optional(datos.observaciones),
++        datos.activo,
++        id
++      ]
++    );
++
++    if (!result.rows[0]) {
++      return res.status(404).json({ error: 'Cliente no encontrado' });
++    }
++
++    return res.json(result.rows[0]);
++  } catch (error) {
++    if (error.code === '23505') {
++      return res.status(409).json({ error: 'Ya existe un cliente con ese RUT' });
++    }
++    next(error);
++  }
++}
++
++module.exports = { listar, crear, actualizar };
+diff --git a/backend/src/routes/clientesRoutes.js b/backend/src/routes/clientesRoutes.js
+new file mode 100644
+index 0000000..10c1bd0
+--- /dev/null
++++ b/backend/src/routes/clientesRoutes.js
+@@ -0,0 +1,9 @@
++const router = require('express').Router();
++const { listar, crear, actualizar } = require('../controllers/clientesController');
++const { auth, rolesPermitidos } = require('../middleware/auth');
++
++router.get('/', auth, rolesPermitidos('admin', 'supervisor'), listar);
++router.post('/', auth, rolesPermitidos('admin'), crear);
++router.put('/:id', auth, rolesPermitidos('admin'), actualizar);
++
++module.exports = router;
+diff --git a/frontend/src/pages/Clientes.jsx b/frontend/src/pages/Clientes.jsx
+new file mode 100644
+index 0000000..0cc4961
+--- /dev/null
++++ b/frontend/src/pages/Clientes.jsx
+@@ -0,0 +1,209 @@
++import { useEffect, useMemo, useState } from 'react';
++import AppShell from '../components/AppShell';
++import { api } from '../api/cliente';
++import { useAuth } from '../context/AuthContext';
++
++const vacio = {
++  nombre: '',
++  rut: '',
++  telefono: '',
++  email: '',
++  direccion: '',
++  contacto: '',
++  observaciones: '',
++  activo: true
++};
++
++export default function Clientes() {
++  const { usuario } = useAuth();
++  const puedeEditar = usuario?.rol === 'admin';
++
++  const [clientes, setClientes] = useState([]);
++  const [form, setForm] = useState(vacio);
++  const [editando, setEditando] = useState(null);
++  const [buscar, setBuscar] = useState('');
++  const [error, setError] = useState('');
++  const [mensaje, setMensaje] = useState('');
++  const [guardando, setGuardando] = useState(false);
++
++  async function cargar() {
++    try {
++      setClientes(await api.clientes());
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  useEffect(() => {
++    cargar();
++  }, []);
++
++  const filtrados = useMemo(() => {
++    const q = buscar.trim().toLowerCase();
++    if (!q) return clientes;
++
++    return clientes.filter((c) =>
++      [c.nombre, c.rut, c.telefono, c.email, c.direccion, c.contacto]
++        .filter(Boolean)
++        .some((v) => String(v).toLowerCase().includes(q))
++    );
++  }, [clientes, buscar]);
++
++  const resumen = useMemo(() => ({
++    activos: clientes.filter((c) => c.activo).length,
++    inactivos: clientes.filter((c) => !c.activo).length,
++    servicios: clientes.reduce((total, c) => total + Number(c.servicios_activos || 0), 0)
++  }), [clientes]);
++
++  function nuevo() {
++    setEditando(null);
++    setForm(vacio);
++    setError('');
++    setMensaje('');
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  function editar(cliente) {
++    setEditando(cliente.id);
++    setForm({
++      nombre: cliente.nombre || '',
++      rut: cliente.rut || '',
++      telefono: cliente.telefono || '',
++      email: cliente.email || '',
++      direccion: cliente.direccion || '',
++      contacto: cliente.contacto || '',
++      observaciones: cliente.observaciones || '',
++      activo: Boolean(cliente.activo)
++    });
++    setError('');
++    setMensaje('');
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  async function guardar(e) {
++    e.preventDefault();
++    setGuardando(true);
++    setError('');
++    setMensaje('');
++
++    try {
++      if (editando) {
++        await api.actualizarCliente(editando, form);
++        setMensaje('Cliente actualizado correctamente.');
++      } else {
++        await api.crearCliente(form);
++        setMensaje('Cliente creado correctamente.');
++      }
++
++      setForm(vacio);
++      setEditando(null);
++      await cargar();
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setGuardando(false);
++    }
++  }
++
++  return (
++    <AppShell>
++      <section className="page-head">
++        <div>
++          <div className="eyebrow">ADMINISTRACIÓN</div>
++          <h1>Clientes</h1>
++          <p>Empresas y organizaciones a las que SecureShift presta servicios.</p>
++        </div>
++
++        {puedeEditar && (
++          <button className="btn btn-primary" onClick={nuevo}>+ Nuevo cliente</button>
++        )}
++      </section>
++
++      {error && <div className="alert alert-error">{error}</div>}
++      {mensaje && <div className="alert alert-success">{mensaje}</div>}
++
++      <div className="metrics client-metrics">
++        <article className="metric"><span>Clientes activos</span><strong>{resumen.activos}</strong></article>
++        <article className="metric"><span>Inactivos</span><strong>{resumen.inactivos}</strong></article>
++        <article className="metric"><span>Servicios activos</span><strong>{resumen.servicios}</strong></article>
++      </div>
++
++      {puedeEditar && (
++        <form className="panel" onSubmit={guardar}>
++          <div className="panel-title">
++            <div>
++              <div className="eyebrow">{editando ? 'EDITAR' : 'NUEVO'}</div>
++              <h2>{editando ? 'Cliente' : 'Alta de cliente'}</h2>
++            </div>
++            {editando && <button type="button" className="btn btn-light" onClick={nuevo}>Cancelar</button>}
++          </div>
++
++          <div className="form-grid">
++            <label>Razón social / Nombre
++              <input value={form.nombre} onChange={(e) => setForm({ ...form, nombre: e.target.value })} required />
++            </label>
++            <label>RUT
++              <input value={form.rut} onChange={(e) => setForm({ ...form, rut: e.target.value })} placeholder="Ej. 210000000019" />
++            </label>
++            <label>Persona de contacto
++              <input value={form.contacto} onChange={(e) => setForm({ ...form, contacto: e.target.value })} />
++            </label>
++            <label>Teléfono
++              <input value={form.telefono} onChange={(e) => setForm({ ...form, telefono: e.target.value })} />
++            </label>
++            <label>Correo
++              <input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
++            </label>
++            <label>Dirección administrativa
++              <input value={form.direccion} onChange={(e) => setForm({ ...form, direccion: e.target.value })} />
++            </label>
++          </div>
++
++          <label>Observaciones
++            <textarea value={form.observaciones} onChange={(e) => setForm({ ...form, observaciones: e.target.value })} rows="4" />
++          </label>
++
++          <label className="check-row">
++            <input type="checkbox" checked={form.activo} onChange={(e) => setForm({ ...form, activo: e.target.checked })} />
++            <span><strong>Cliente activo</strong><small>Puede tener servicios operativos asociados.</small></span>
++          </label>
++
++          <button className="btn btn-primary" disabled={guardando}>
++            {guardando ? 'Guardando...' : editando ? 'Guardar cambios' : 'Crear cliente'}
++          </button>
++        </form>
++      )}
++
++      <section className="panel">
++        <div className="personal-toolbar">
++          <div><div className="eyebrow">CARTERA</div><h2>{clientes.length} clientes</h2></div>
++          <input className="search-input" placeholder="Buscar nombre, RUT, contacto o teléfono" value={buscar} onChange={(e) => setBuscar(e.target.value)} />
++        </div>
++
++        <div className="client-list">
++          {filtrados.map((cliente) => (
++            <article className="client-card" key={cliente.id}>
++              <div className="client-icon">{cliente.nombre.slice(0, 1).toUpperCase()}</div>
++              <div className="client-main">
++                <div className="person-title">
++                  <strong>{cliente.nombre}</strong>
++                  <span className={`pill ${cliente.activo ? 'pill-ok' : ''}`}>{cliente.activo ? 'Activo' : 'Inactivo'}</span>
++                </div>
++                <span>{cliente.contacto || 'Sin contacto principal'}</span>
++                <small>{[cliente.rut && `RUT ${cliente.rut}`, cliente.telefono, cliente.email].filter(Boolean).join(' · ')}</small>
++                {cliente.direccion && <small>{cliente.direccion}</small>}
++              </div>
++              <div className="client-services">
++                <span>Servicios activos</span>
++                <strong>{cliente.servicios_activos}</strong>
++                <small>{cliente.servicios_total} total</small>
++              </div>
++              {puedeEditar && <button className="btn btn-light" onClick={() => editar(cliente)}>Editar</button>}
++            </article>
++          ))}
++          {filtrados.length === 0 && <p className="muted">No hay clientes que coincidan con la búsqueda.</p>}
++        </div>
++      </section>
++    </AppShell>
++  );
++}

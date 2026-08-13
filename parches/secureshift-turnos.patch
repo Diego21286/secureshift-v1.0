@@ -1,0 +1,690 @@
+diff -ruN '--exclude=.git' a/backend/src/controllers/turnosController.js b/backend/src/controllers/turnosController.js
+--- a/backend/src/controllers/turnosController.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/controllers/turnosController.js	2026-08-12 03:33:27.671204710 +0000
+@@ -0,0 +1,221 @@
++const { z } = require('zod');
++const pool = require('../config/db');
++
++const horaRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
++
++const turnoSchema = z.object({
++  servicio_id: z.coerce.number().int().positive(),
++  nombre: z.string().trim().min(2).max(100),
++  hora_inicio: z.string().regex(horaRegex, 'Hora de inicio inválida'),
++  hora_fin: z.string().regex(horaRegex, 'Hora de fin inválida'),
++  activo: z.boolean().default(true)
++}).superRefine((datos, ctx) => {
++  if (datos.hora_inicio === datos.hora_fin) {
++    ctx.addIssue({
++      code: z.ZodIssueCode.custom,
++      message: 'La hora de inicio y fin no pueden ser iguales',
++      path: ['hora_fin']
++    });
++  }
++});
++
++async function validarServicio(servicioId, activo) {
++  const result = await pool.query(
++    `
++    SELECT s.id, s.nombre, s.activo, c.activo AS cliente_activo
++    FROM servicios s
++    JOIN clientes c ON c.id = s.cliente_id
++    WHERE s.id = $1
++    `,
++    [servicioId]
++  );
++
++  const servicio = result.rows[0];
++
++  if (!servicio) {
++    const error = new Error('El servicio seleccionado no existe');
++    error.status = 400;
++    throw error;
++  }
++
++  if (activo && !servicio.activo) {
++    const error = new Error('No podés activar un turno de un servicio inactivo');
++    error.status = 400;
++    throw error;
++  }
++
++  if (activo && !servicio.cliente_activo) {
++    const error = new Error('No podés activar un turno de un cliente inactivo');
++    error.status = 400;
++    throw error;
++  }
++}
++
++async function listar(req, res, next) {
++  try {
++    const servicioId = req.query.servicio_id ? Number(req.query.servicio_id) : null;
++
++    if (req.query.servicio_id && (!Number.isInteger(servicioId) || servicioId <= 0)) {
++      return res.status(400).json({ error: 'Servicio inválido' });
++    }
++
++    const result = await pool.query(
++      `
++      SELECT
++        t.id,
++        t.servicio_id,
++        t.nombre,
++        TO_CHAR(t.hora_inicio, 'HH24:MI') AS hora_inicio,
++        TO_CHAR(t.hora_fin, 'HH24:MI') AS hora_fin,
++        t.activo,
++        s.nombre AS servicio,
++        s.activo AS servicio_activo,
++        c.id AS cliente_id,
++        c.nombre AS cliente,
++        c.activo AS cliente_activo,
++        COUNT(a.id) FILTER (
++          WHERE a.fecha >= CURRENT_DATE
++            AND a.estado IN ('asignado', 'en_servicio')
++        )::int AS asignaciones_pendientes
++      FROM turnos t
++      JOIN servicios s ON s.id = t.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      LEFT JOIN asignaciones a ON a.turno_id = t.id
++      WHERE ($1::bigint IS NULL OR t.servicio_id = $1)
++      GROUP BY t.id, s.id, c.id
++      ORDER BY t.activo DESC, c.nombre ASC, s.nombre ASC, t.hora_inicio ASC
++      `,
++      [servicioId]
++    );
++
++    return res.json(result.rows);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function crear(req, res, next) {
++  try {
++    const datos = turnoSchema.parse(req.body);
++    await validarServicio(datos.servicio_id, datos.activo);
++
++    const repetido = await pool.query(
++      `
++      SELECT id
++      FROM turnos
++      WHERE servicio_id = $1
++        AND LOWER(nombre) = LOWER($2)
++      LIMIT 1
++      `,
++      [datos.servicio_id, datos.nombre]
++    );
++
++    if (repetido.rows[0]) {
++      return res.status(409).json({ error: 'Ya existe un turno con ese nombre en el servicio seleccionado' });
++    }
++
++    const result = await pool.query(
++      `
++      INSERT INTO turnos (servicio_id, nombre, hora_inicio, hora_fin, activo)
++      VALUES ($1,$2,$3,$4,$5)
++      RETURNING
++        id,
++        servicio_id,
++        nombre,
++        TO_CHAR(hora_inicio, 'HH24:MI') AS hora_inicio,
++        TO_CHAR(hora_fin, 'HH24:MI') AS hora_fin,
++        activo
++      `,
++      [datos.servicio_id, datos.nombre, datos.hora_inicio, datos.hora_fin, datos.activo]
++    );
++
++    return res.status(201).json(result.rows[0]);
++  } catch (error) {
++    if (error.status) {
++      return res.status(error.status).json({ error: error.message });
++    }
++    next(error);
++  }
++}
++
++async function actualizar(req, res, next) {
++  try {
++    const id = Number(req.params.id);
++    if (!Number.isInteger(id) || id <= 0) {
++      return res.status(400).json({ error: 'Turno inválido' });
++    }
++
++    const datos = turnoSchema.parse(req.body);
++    await validarServicio(datos.servicio_id, datos.activo);
++
++    const actual = await pool.query(`SELECT id FROM turnos WHERE id = $1`, [id]);
++    if (!actual.rows[0]) {
++      return res.status(404).json({ error: 'Turno no encontrado' });
++    }
++
++    const repetido = await pool.query(
++      `
++      SELECT id
++      FROM turnos
++      WHERE servicio_id = $1
++        AND LOWER(nombre) = LOWER($2)
++        AND id <> $3
++      LIMIT 1
++      `,
++      [datos.servicio_id, datos.nombre, id]
++    );
++
++    if (repetido.rows[0]) {
++      return res.status(409).json({ error: 'Ya existe otro turno con ese nombre en el servicio seleccionado' });
++    }
++
++    if (!datos.activo) {
++      const pendientes = await pool.query(
++        `
++        SELECT COUNT(*)::int AS total
++        FROM asignaciones
++        WHERE turno_id = $1
++          AND fecha >= CURRENT_DATE
++          AND estado IN ('asignado', 'en_servicio')
++        `,
++        [id]
++      );
++
++      if (pendientes.rows[0].total > 0) {
++        return res.status(400).json({
++          error: `No podés desactivar el turno mientras tenga ${pendientes.rows[0].total} asignación(es) vigente(s)`
++        });
++      }
++    }
++
++    const result = await pool.query(
++      `
++      UPDATE turnos
++      SET
++        servicio_id = $1,
++        nombre = $2,
++        hora_inicio = $3,
++        hora_fin = $4,
++        activo = $5
++      WHERE id = $6
++      RETURNING
++        id,
++        servicio_id,
++        nombre,
++        TO_CHAR(hora_inicio, 'HH24:MI') AS hora_inicio,
++        TO_CHAR(hora_fin, 'HH24:MI') AS hora_fin,
++        activo
++      `,
++      [datos.servicio_id, datos.nombre, datos.hora_inicio, datos.hora_fin, datos.activo, id]
++    );
++
++    return res.json(result.rows[0]);
++  } catch (error) {
++    if (error.status) {
++      return res.status(error.status).json({ error: error.message });
++    }
++    next(error);
++  }
++}
++
++module.exports = { listar, crear, actualizar };
+diff -ruN '--exclude=.git' a/backend/src/routes/turnosRoutes.js b/backend/src/routes/turnosRoutes.js
+--- a/backend/src/routes/turnosRoutes.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/routes/turnosRoutes.js	2026-08-12 03:33:27.675204710 +0000
+@@ -0,0 +1,9 @@
++const router = require('express').Router();
++const { listar, crear, actualizar } = require('../controllers/turnosController');
++const { auth, rolesPermitidos } = require('../middleware/auth');
++
++router.get('/', auth, rolesPermitidos('admin', 'supervisor'), listar);
++router.post('/', auth, rolesPermitidos('admin'), crear);
++router.put('/:id', auth, rolesPermitidos('admin'), actualizar);
++
++module.exports = router;
+diff -ruN '--exclude=.git' a/backend/src/server.js b/backend/src/server.js
+--- a/backend/src/server.js	2026-08-12 03:19:05.668113064 +0000
++++ b/backend/src/server.js	2026-08-12 03:33:28.806881204 +0000
+@@ -14,6 +14,7 @@
+ const marcajesRoutes = require('./routes/marcajesRoutes');
+ const personalRoutes = require('./routes/personalRoutes');
+ const clientesRoutes = require('./routes/clientesRoutes');
++const turnosRoutes = require('./routes/turnosRoutes');
+ 
+ const app = express();
+ const PORT = Number(process.env.PORT || 4400);
+@@ -55,6 +56,7 @@
+ app.use('/api/marcajes', marcajesRoutes);
+ app.use('/api/personal', personalRoutes);
+ app.use('/api/clientes', clientesRoutes);
++app.use('/api/turnos', turnosRoutes);
+ 
+ app.use((req, res) => {
+   res.status(404).json({ error: 'Ruta no encontrada' });
+diff -ruN '--exclude=.git' a/docs/ROADMAP.md b/docs/ROADMAP.md
+--- a/docs/ROADMAP.md	2026-08-12 03:20:22.707872122 +0000
++++ b/docs/ROADMAP.md	2026-08-12 03:33:28.807501949 +0000
+@@ -4,6 +4,7 @@
+ - CRUD de personal. ✅
+ - CRUD de clientes. ✅
+ - CRUD de servicios. ✅
++- Configuración de turnos por servicio. ✅
+ - Calendario semanal de turnos.
+ - Asignaciones desde el panel.
+ 
+diff -ruN '--exclude=.git' a/frontend/src/App.jsx b/frontend/src/App.jsx
+--- a/frontend/src/App.jsx	2026-08-12 03:19:05.668113064 +0000
++++ b/frontend/src/App.jsx	2026-08-12 03:33:28.807373644 +0000
+@@ -7,6 +7,7 @@
+ import Guardia from './pages/Guardia';
+ import Personal from './pages/Personal';
+ import Clientes from './pages/Clientes';
++import Turnos from './pages/Turnos';
+ 
+ function HomeRedirect() {
+   const { usuario } = useAuth();
+@@ -56,6 +57,15 @@
+           </ProtectedRoute>
+         }
+       />
++
++      <Route
++        path="/admin/turnos"
++        element={
++          <ProtectedRoute roles={['admin', 'supervisor']}>
++            <Turnos />
++          </ProtectedRoute>
++        }
++      />
+ 
+       <Route
+         path="/guardia"
+diff -ruN '--exclude=.git' a/frontend/src/api/cliente.js b/frontend/src/api/cliente.js
+--- a/frontend/src/api/cliente.js	2026-08-12 03:20:21.454126976 +0000
++++ b/frontend/src/api/cliente.js	2026-08-12 03:33:28.807091393 +0000
+@@ -64,5 +64,13 @@
+     request('/clientes', { method: 'POST', body: JSON.stringify(payload) }),
+ 
+   actualizarCliente: (id, payload) =>
+-    request(`/clientes/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
++    request(`/clientes/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
++
++  turnos: () => request('/turnos'),
++
++  crearTurno: (payload) =>
++    request('/turnos', { method: 'POST', body: JSON.stringify(payload) }),
++
++  actualizarTurno: (id, payload) =>
++    request(`/turnos/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
+ };
+diff -ruN '--exclude=.git' a/frontend/src/components/AppShell.jsx b/frontend/src/components/AppShell.jsx
+--- a/frontend/src/components/AppShell.jsx	2026-08-12 03:19:05.668113064 +0000
++++ b/frontend/src/components/AppShell.jsx	2026-08-12 03:33:28.807232404 +0000
+@@ -27,6 +27,7 @@
+           <NavLink to="/admin/personal">Personal</NavLink>
+           <NavLink to="/admin/clientes">Clientes</NavLink>
+           <NavLink to="/admin/servicios">Servicios</NavLink>
++          <NavLink to="/admin/turnos">Turnos</NavLink>
+         </nav>
+       ) : (
+         <nav className="admin-nav">
+diff -ruN '--exclude=.git' a/frontend/src/pages/Turnos.jsx b/frontend/src/pages/Turnos.jsx
+--- a/frontend/src/pages/Turnos.jsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/Turnos.jsx	2026-08-12 03:33:29.016329821 +0000
+@@ -0,0 +1,311 @@
++import { useEffect, useMemo, useState } from 'react';
++import AppShell from '../components/AppShell';
++import { api } from '../api/cliente';
++import { useAuth } from '../context/AuthContext';
++
++const vacio = {
++  servicio_id: '',
++  nombre: '',
++  hora_inicio: '07:00',
++  hora_fin: '19:00',
++  activo: true
++};
++
++function minutos(hora) {
++  const [h, m] = String(hora || '00:00').split(':').map(Number);
++  return h * 60 + m;
++}
++
++function cruzaMedianoche(turno) {
++  return minutos(turno.hora_fin) <= minutos(turno.hora_inicio);
++}
++
++function duracion(turno) {
++  const inicio = minutos(turno.hora_inicio);
++  let fin = minutos(turno.hora_fin);
++  if (fin <= inicio) fin += 24 * 60;
++  const total = fin - inicio;
++  const horas = Math.floor(total / 60);
++  const mins = total % 60;
++  return mins ? `${horas} h ${mins} min` : `${horas} h`;
++}
++
++export default function Turnos() {
++  const { usuario } = useAuth();
++  const puedeEditar = usuario?.rol === 'admin';
++
++  const [turnos, setTurnos] = useState([]);
++  const [servicios, setServicios] = useState([]);
++  const [form, setForm] = useState(vacio);
++  const [editando, setEditando] = useState(null);
++  const [buscar, setBuscar] = useState('');
++  const [error, setError] = useState('');
++  const [mensaje, setMensaje] = useState('');
++  const [guardando, setGuardando] = useState(false);
++
++  async function cargar() {
++    try {
++      const [listaTurnos, listaServicios] = await Promise.all([
++        api.turnos(),
++        api.servicios()
++      ]);
++      setTurnos(listaTurnos);
++      setServicios(listaServicios);
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  useEffect(() => {
++    cargar();
++  }, []);
++
++  const resumen = useMemo(() => ({
++    activos: turnos.filter((t) => t.activo).length,
++    inactivos: turnos.filter((t) => !t.activo).length,
++    nocturnos: turnos.filter((t) => cruzaMedianoche(t)).length
++  }), [turnos]);
++
++  const filtrados = useMemo(() => {
++    const q = buscar.trim().toLowerCase();
++    if (!q) return turnos;
++
++    return turnos.filter((turno) =>
++      [turno.nombre, turno.servicio, turno.cliente, turno.hora_inicio, turno.hora_fin]
++        .filter(Boolean)
++        .some((valor) => String(valor).toLowerCase().includes(q))
++    );
++  }, [turnos, buscar]);
++
++  const serviciosActivos = servicios.filter((servicio) => servicio.activo && servicio.cliente_activo !== false);
++
++  function nuevo() {
++    const primero = serviciosActivos[0];
++    setEditando(null);
++    setForm({ ...vacio, servicio_id: primero ? String(primero.id) : '' });
++    setError('');
++    setMensaje('');
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  function editar(turno) {
++    setEditando(turno.id);
++    setForm({
++      servicio_id: String(turno.servicio_id),
++      nombre: turno.nombre || '',
++      hora_inicio: turno.hora_inicio || '07:00',
++      hora_fin: turno.hora_fin || '19:00',
++      activo: Boolean(turno.activo)
++    });
++    setError('');
++    setMensaje('');
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  async function guardar(e) {
++    e.preventDefault();
++    setGuardando(true);
++    setError('');
++    setMensaje('');
++
++    try {
++      const payload = {
++        ...form,
++        servicio_id: Number(form.servicio_id)
++      };
++
++      if (editando) {
++        await api.actualizarTurno(editando, payload);
++        setMensaje('Turno actualizado correctamente.');
++      } else {
++        await api.crearTurno(payload);
++        setMensaje('Turno creado correctamente.');
++      }
++
++      setEditando(null);
++      setForm(vacio);
++      await cargar();
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setGuardando(false);
++    }
++  }
++
++  return (
++    <AppShell>
++      <section className="page-head">
++        <div>
++          <div className="eyebrow">PLANIFICACIÓN</div>
++          <h1>Turnos</h1>
++          <p>Franjas horarias operativas asociadas a cada servicio o puesto.</p>
++        </div>
++
++        {puedeEditar && (
++          <button className="btn btn-primary" onClick={nuevo}>+ Nuevo turno</button>
++        )}
++      </section>
++
++      {error && <div className="alert alert-error">{error}</div>}
++      {mensaje && <div className="alert alert-success">{mensaje}</div>}
++
++      <div className="metrics shift-metrics">
++        <article className="metric"><span>Turnos activos</span><strong>{resumen.activos}</strong></article>
++        <article className="metric"><span>Inactivos</span><strong>{resumen.inactivos}</strong></article>
++        <article className="metric"><span>Cruzan medianoche</span><strong>{resumen.nocturnos}</strong></article>
++      </div>
++
++      {puedeEditar && (
++        <form className="panel" onSubmit={guardar}>
++          <div className="panel-title">
++            <div>
++              <div className="eyebrow">{editando ? 'EDITAR' : 'NUEVO'}</div>
++              <h2>{editando ? 'Turno operativo' : 'Alta de turno'}</h2>
++            </div>
++            {editando && (
++              <button type="button" className="btn btn-light" onClick={nuevo}>Cancelar</button>
++            )}
++          </div>
++
++          {serviciosActivos.length === 0 && !editando && (
++            <div className="alert alert-error">Primero necesitás al menos un servicio activo.</div>
++          )}
++
++          <div className="form-grid">
++            <label>Servicio / Puesto
++              <select
++                value={form.servicio_id}
++                onChange={(e) => setForm({ ...form, servicio_id: e.target.value })}
++                required
++              >
++                <option value="">Seleccionar servicio</option>
++                {servicios.map((servicio) => (
++                  <option
++                    key={servicio.id}
++                    value={servicio.id}
++                    disabled={!servicio.activo && String(servicio.id) !== String(form.servicio_id)}
++                  >
++                    {servicio.cliente} — {servicio.nombre}{servicio.activo ? '' : ' (inactivo)'}
++                  </option>
++                ))}
++              </select>
++            </label>
++
++            <label>Nombre del turno
++              <input
++                value={form.nombre}
++                onChange={(e) => setForm({ ...form, nombre: e.target.value })}
++                placeholder="Ej. Turno diurno"
++                required
++              />
++            </label>
++
++            <label>Hora de inicio
++              <input
++                type="time"
++                value={form.hora_inicio}
++                onChange={(e) => setForm({ ...form, hora_inicio: e.target.value })}
++                required
++              />
++            </label>
++
++            <label>Hora de finalización
++              <input
++                type="time"
++                value={form.hora_fin}
++                onChange={(e) => setForm({ ...form, hora_fin: e.target.value })}
++                required
++              />
++            </label>
++          </div>
++
++          {form.hora_inicio && form.hora_fin && form.hora_inicio !== form.hora_fin && (
++            <div className="shift-preview">
++              <div>
++                <span>Vista previa</span>
++                <strong>{form.hora_inicio} → {form.hora_fin}</strong>
++              </div>
++              <div>
++                <span>Duración</span>
++                <strong>{duracion(form)}</strong>
++              </div>
++              {cruzaMedianoche(form) && <span className="pill pill-night">Cruza medianoche</span>}
++            </div>
++          )}
++
++          <label className="check-row">
++            <input
++              type="checkbox"
++              checked={form.activo}
++              onChange={(e) => setForm({ ...form, activo: e.target.checked })}
++            />
++            <span>
++              <strong>Turno activo</strong>
++              <small>Podrá utilizarse para crear nuevas asignaciones.</small>
++            </span>
++          </label>
++
++          <button className="btn btn-primary" disabled={guardando || (!serviciosActivos.length && !editando)}>
++            {guardando ? 'Guardando...' : editando ? 'Guardar cambios' : 'Crear turno'}
++          </button>
++        </form>
++      )}
++
++      <section className="panel">
++        <div className="personal-toolbar">
++          <div>
++            <div className="eyebrow">HORARIOS</div>
++            <h2>{turnos.length} turnos</h2>
++          </div>
++          <input
++            className="search-input"
++            placeholder="Buscar turno, puesto, cliente u horario"
++            value={buscar}
++            onChange={(e) => setBuscar(e.target.value)}
++          />
++        </div>
++
++        <div className="shift-admin-list">
++          {filtrados.map((turno) => (
++            <article className="shift-admin-card" key={turno.id}>
++              <div className="shift-admin-main">
++                <div>
++                  <div className="person-title">
++                    <strong>{turno.nombre}</strong>
++                    <span className={`pill ${turno.activo ? 'pill-ok' : ''}`}>
++                      {turno.activo ? 'Activo' : 'Inactivo'}
++                    </span>
++                    {cruzaMedianoche(turno) && <span className="pill pill-night">Nocturno</span>}
++                  </div>
++                  <span>{turno.servicio}</span>
++                  <small>{turno.cliente}</small>
++                </div>
++
++                <div className="shift-time">
++                  <strong>{turno.hora_inicio} → {turno.hora_fin}</strong>
++                  <small>{duracion(turno)}</small>
++                </div>
++
++                {puedeEditar && (
++                  <button className="btn btn-light" onClick={() => editar(turno)}>Editar</button>
++                )}
++              </div>
++
++              <div className="shift-admin-meta">
++                {Number(turno.asignaciones_pendientes) > 0 ? (
++                  <span className="pill">{turno.asignaciones_pendientes} asignación(es) vigente(s)</span>
++                ) : (
++                  <span className="pill">Sin asignaciones vigentes</span>
++                )}
++              </div>
++            </article>
++          ))}
++
++          {filtrados.length === 0 && (
++            <p className="muted">No hay turnos que coincidan con la búsqueda.</p>
++          )}
++        </div>
++      </section>
++    </AppShell>
++  );
++}
+diff -ruN '--exclude=.git' a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+--- a/frontend/src/styles/index.css	2026-08-12 03:20:21.639204710 +0000
++++ b/frontend/src/styles/index.css	2026-08-12 03:33:29.019204710 +0000
+@@ -365,3 +365,47 @@
+ @media(max-width:500px){
+   .service-metrics{grid-template-columns:1fr}
+ }
++
++/* Gestión de turnos */
++.shift-metrics { grid-template-columns: repeat(3, 1fr); }
++.shift-preview {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 1.5rem;
++  background: #f8f4ed;
++  border-radius: 14px;
++  padding: 1rem;
++  margin: 0 0 1rem;
++}
++.shift-preview > div { display: grid; gap: .15rem; }
++.shift-preview span { color: #7b8581; font-size: .8rem; }
++.shift-preview strong { color: #123f33; }
++.pill-night { background: #e8e6f3; color: #433c71; }
++.shift-admin-list { display: grid; gap: .8rem; }
++.shift-admin-card {
++  border: 1px solid #ece7e0;
++  border-radius: 18px;
++  padding: 1.1rem;
++}
++.shift-admin-main {
++  display: grid;
++  grid-template-columns: minmax(0, 1fr) auto auto;
++  align-items: center;
++  gap: 1.2rem;
++}
++.shift-admin-main > div:first-child { display: grid; gap: .25rem; min-width: 0; }
++.shift-admin-main > div:first-child > span { color: #586761; font-weight: 700; }
++.shift-admin-main small { color: #7c8582; }
++.shift-time { display: grid; text-align: right; gap: .15rem; min-width: 135px; }
++.shift-time strong { color: #123f33; font-size: 1.05rem; }
++.shift-admin-meta { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .8rem; }
++@media(max-width:700px){
++  .shift-metrics{grid-template-columns:1fr 1fr 1fr}
++  .shift-admin-main{grid-template-columns:1fr}
++  .shift-time{text-align:left}
++  .shift-admin-main>.btn{width:100%}
++}
++@media(max-width:500px){
++  .shift-metrics{grid-template-columns:1fr}
++}

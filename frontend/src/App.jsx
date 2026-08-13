@@ -7,6 +7,10 @@ import Servicios from './pages/Servicios';
 import Guardia from './pages/Guardia';
 import Personal from './pages/Personal';
 import Clientes from './pages/Clientes';
+import Turnos from './pages/Turnos';
+import Asignaciones from './pages/Asignaciones';
+import Incidencias from './pages/Incidencias';
+import GuardiaNovedades from './pages/GuardiaNovedades';
 
 function HomeRedirect() {
   const { usuario } = useAuth();
@@ -58,10 +62,49 @@ export default function App() {
       />
 
       <Route
+        path="/admin/turnos"
+        element={
+          <ProtectedRoute roles={['admin', 'supervisor']}>
+            <Turnos />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/admin/asignaciones"
+        element={
+          <ProtectedRoute roles={['admin', 'supervisor']}>
+            <Asignaciones />
+          </ProtectedRoute>
+        }
+      />
+
+
+
+      <Route
+        path="/admin/incidencias"
+        element={
+          <ProtectedRoute roles={['admin', 'supervisor']}>
+            <Incidencias />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
         path="/guardia"
         element={
           <ProtectedRoute roles={['guardia']}>
             <Guardia />
+          </ProtectedRoute>
+        }
+      />
+
+
+      <Route
+        path="/guardia/novedades"
+        element={
+          <ProtectedRoute roles={['guardia']}>
+            <GuardiaNovedades />
           </ProtectedRoute>
         }
       />

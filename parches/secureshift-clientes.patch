@@ -1,0 +1,159 @@
+diff --git a/backend/database/schema.sql b/backend/database/schema.sql
+index fd9eada..27ad77c 100644
+--- a/backend/database/schema.sql
++++ b/backend/database/schema.sql
+@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS clientes (
+   rut VARCHAR(40),
+   telefono VARCHAR(50),
+   email VARCHAR(180),
++  direccion TEXT,
++  contacto VARCHAR(120),
++  observaciones TEXT,
+   activo BOOLEAN NOT NULL DEFAULT TRUE,
+   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ );
+@@ -73,3 +76,5 @@ CREATE INDEX IF NOT EXISTS idx_marcajes_usuario_created ON marcajes(usuario_id,
+ CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);
+ 
+ CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique ON usuarios(documento) WHERE documento IS NOT NULL AND documento <> '';
++
++CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_rut_unique ON clientes(rut) WHERE rut IS NOT NULL AND rut <> '';
+diff --git a/backend/package.json b/backend/package.json
+index 1a563be..c8d92f5 100644
+--- a/backend/package.json
++++ b/backend/package.json
+@@ -8,7 +8,8 @@
+     "db:init": "node src/seed/initDb.js",
+     "seed": "node src/seed/seed.js",
+     "check": "node --check src/server.js",
+-    "migrate:personal": "node src/seed/migratePersonal.js"
++    "migrate:personal": "node src/seed/migratePersonal.js",
++    "migrate:clientes": "node src/seed/migrateClientes.js"
+   },
+   "dependencies": {
+     "bcryptjs": "^2.4.3",
+diff --git a/backend/src/server.js b/backend/src/server.js
+index e09f6ad..4e93bf5 100644
+--- a/backend/src/server.js
++++ b/backend/src/server.js
+@@ -13,6 +13,7 @@ const serviciosRoutes = require('./routes/serviciosRoutes');
+ const guardiaRoutes = require('./routes/guardiaRoutes');
+ const marcajesRoutes = require('./routes/marcajesRoutes');
+ const personalRoutes = require('./routes/personalRoutes');
++const clientesRoutes = require('./routes/clientesRoutes');
+ 
+ const app = express();
+ const PORT = Number(process.env.PORT || 4400);
+@@ -53,6 +54,7 @@ app.use('/api/servicios', serviciosRoutes);
+ app.use('/api/guardia', guardiaRoutes);
+ app.use('/api/marcajes', marcajesRoutes);
+ app.use('/api/personal', personalRoutes);
++app.use('/api/clientes', clientesRoutes);
+ 
+ app.use((req, res) => {
+   res.status(404).json({ error: 'Ruta no encontrada' });
+diff --git a/docs/ROADMAP.md b/docs/ROADMAP.md
+index 12eb809..d65a50b 100644
+--- a/docs/ROADMAP.md
++++ b/docs/ROADMAP.md
+@@ -2,7 +2,8 @@
+ 
+ ## v1.1
+ - CRUD de personal. ✅
+-- CRUD de clientes y servicios.
++- CRUD de clientes. ✅
++- CRUD de servicios.
+ - Calendario semanal de turnos.
+ - Asignaciones desde el panel.
+ 
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+index a86292c..cd367bc 100644
+--- a/frontend/src/App.jsx
++++ b/frontend/src/App.jsx
+@@ -6,6 +6,7 @@ import AdminDashboard from './pages/AdminDashboard';
+ import Servicios from './pages/Servicios';
+ import Guardia from './pages/Guardia';
+ import Personal from './pages/Personal';
++import Clientes from './pages/Clientes';
+ 
+ function HomeRedirect() {
+   const { usuario } = useAuth();
+@@ -38,6 +39,15 @@ export default function App() {
+         }
+       />
+ 
++      <Route
++        path="/admin/clientes"
++        element={
++          <ProtectedRoute roles={['admin', 'supervisor']}>
++            <Clientes />
++          </ProtectedRoute>
++        }
++      />
++
+       <Route
+         path="/admin/servicios"
+         element={
+diff --git a/frontend/src/api/cliente.js b/frontend/src/api/cliente.js
+index b5a73ba..f4ad7dd 100644
+--- a/frontend/src/api/cliente.js
++++ b/frontend/src/api/cliente.js
+@@ -50,5 +50,13 @@ export const api = {
+     request('/personal', { method: 'POST', body: JSON.stringify(payload) }),
+ 
+   actualizarEmpleado: (id, payload) =>
+-    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
++    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
++
++  clientes: () => request('/clientes'),
++
++  crearCliente: (payload) =>
++    request('/clientes', { method: 'POST', body: JSON.stringify(payload) }),
++
++  actualizarCliente: (id, payload) =>
++    request(`/clientes/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
+ };
+diff --git a/frontend/src/components/AppShell.jsx b/frontend/src/components/AppShell.jsx
+index 898f42d..af94978 100644
+--- a/frontend/src/components/AppShell.jsx
++++ b/frontend/src/components/AppShell.jsx
+@@ -25,6 +25,7 @@ export default function AppShell({ children }) {
+         <nav className="admin-nav">
+           <NavLink to="/admin">Dashboard</NavLink>
+           <NavLink to="/admin/personal">Personal</NavLink>
++          <NavLink to="/admin/clientes">Clientes</NavLink>
+           <NavLink to="/admin/servicios">Servicios</NavLink>
+         </nav>
+       ) : (
+diff --git a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+index c224c38..99e92cf 100644
+--- a/frontend/src/styles/index.css
++++ b/frontend/src/styles/index.css
+@@ -290,3 +290,27 @@ input:focus { border-color: #123f33; }
+ select { border:1px solid #d8d8d0; background:white; border-radius:12px; padding:.9rem 1rem; outline:none; font:inherit; }
+ select:focus { border-color:#123f33; }
+ .personal-form{margin-bottom:1rem}.form-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1rem;margin:1rem 0}.check-row{display:flex;align-items:center;gap:.8rem;padding:1rem;background:#f8f4ed;border-radius:14px;margin-bottom:1rem}.check-row input{width:18px;height:18px}.check-row span{display:grid;gap:.15rem}.check-row small{color:#7b8783;font-weight:500}.personal-toolbar{display:flex;justify-content:space-between;align-items:end;gap:1rem;margin-bottom:1rem}.search-input{width:min(430px,100%)}.people-list{display:grid;gap:.7rem}.person-card{display:grid;grid-template-columns:auto 1fr auto;gap:1rem;align-items:center;border:1px solid #ece7e0;border-radius:16px;padding:1rem}.person-avatar{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:#123f33;color:white;font-weight:900;font-size:1.15rem}.person-main{display:grid;gap:.2rem;min-width:0}.person-main>span{color:#586761;font-weight:700}.person-main small{color:#7c8582;overflow-wrap:anywhere}.person-title{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}@media(max-width:700px){.form-grid{grid-template-columns:1fr}.personal-toolbar{align-items:stretch;flex-direction:column}.person-card{grid-template-columns:auto 1fr}.person-card>.btn{grid-column:1/-1}}
++
++
++textarea {
++  border: 1px solid #d8d8d0;
++  background: white;
++  border-radius: 12px;
++  padding: .9rem 1rem;
++  outline: none;
++  font: inherit;
++  resize: vertical;
++}
++textarea:focus { border-color: #123f33; }
++.client-metrics { grid-template-columns: repeat(3, 1fr); }
++.client-list { display: grid; gap: .7rem; }
++.client-card { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; gap:1rem; align-items:center; border:1px solid #ece7e0; border-radius:16px; padding:1rem; }
++.client-icon { width:46px; height:46px; border-radius:14px; display:grid; place-items:center; background:#f27a54; color:white; font-weight:900; font-size:1.15rem; }
++.client-main { display:grid; gap:.2rem; min-width:0; }
++.client-main>span { color:#586761; font-weight:700; }
++.client-main small { color:#7c8582; overflow-wrap:anywhere; }
++.client-services { min-width:110px; display:grid; text-align:right; }
++.client-services span,.client-services small { color:#7c8582; font-size:.78rem; }
++.client-services strong { color:#123f33; font-size:1.7rem; }
++@media(max-width:760px){.client-metrics{grid-template-columns:1fr 1fr 1fr}.client-card{grid-template-columns:auto 1fr}.client-services{text-align:left;grid-column:2}.client-card>.btn{grid-column:1/-1}}
++@media(max-width:500px){.client-metrics{grid-template-columns:1fr}.client-services{grid-column:1/-1}}

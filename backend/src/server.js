@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const express = require('express');
+const path = require('path');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -14,17 +15,25 @@ const guardiaRoutes = require('./routes/guardiaRoutes');
 const marcajesRoutes = require('./routes/marcajesRoutes');
 const personalRoutes = require('./routes/personalRoutes');
 const clientesRoutes = require('./routes/clientesRoutes');
+const turnosRoutes = require('./routes/turnosRoutes');
+const asignacionesRoutes = require('./routes/asignacionesRoutes');
+const incidenciasRoutes = require('./routes/incidenciasRoutes');
 
 const app = express();
 const PORT = Number(process.env.PORT || 4400);
 
-app.use(helmet());
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' }
+  })
+);
 app.use(
   cors({
     origin: process.env.FRONTEND_URL || 'http://localhost:5190'
   })
 );
 app.use(express.json({ limit: '1mb' }));
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 app.use(
   '/api',
   rateLimit({
@@ -55,6 +64,9 @@ app.use('/api/guardia', guardiaRoutes);
 app.use('/api/marcajes', marcajesRoutes);
 app.use('/api/personal', personalRoutes);
 app.use('/api/clientes', clientesRoutes);
+app.use('/api/turnos', turnosRoutes);
+app.use('/api/asignaciones', asignacionesRoutes);
+app.use('/api/incidencias', incidenciasRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Ruta no encontrada' });
@@ -68,6 +80,16 @@ app.use((error, _req, res, _next) => {
       error: 'Datos inválidos',
       detalles: error.issues
     });
+  }
+
+  if (error?.code === 'LIMIT_FILE_SIZE') {
+    return res.status(400).json({
+      error: 'La foto supera el máximo permitido de 5 MB'
+    });
+  }
+
+  if (error?.message === 'La evidencia debe ser JPG, PNG o WEBP') {
+    return res.status(400).json({ error: error.message });
   }
 
   return res.status(500).json({

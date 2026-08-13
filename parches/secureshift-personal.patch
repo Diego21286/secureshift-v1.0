@@ -1,0 +1,301 @@
+diff -ruN a/backend/database/schema.sql b/backend/database/schema.sql
+--- a/backend/database/schema.sql	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/database/schema.sql	2026-08-12 01:32:55.339351434 +0000
+@@ -5,6 +5,7 @@
+   password_hash TEXT NOT NULL,
+   rol VARCHAR(20) NOT NULL CHECK (rol IN ('admin', 'supervisor', 'guardia')),
+   telefono VARCHAR(40),
++  documento VARCHAR(30),
+   activo BOOLEAN NOT NULL DEFAULT TRUE,
+   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+ );
+@@ -70,3 +71,5 @@
+ CREATE INDEX IF NOT EXISTS idx_asignaciones_usuario_fecha ON asignaciones(usuario_id, fecha);
+ CREATE INDEX IF NOT EXISTS idx_marcajes_usuario_created ON marcajes(usuario_id, created_at DESC);
+ CREATE INDEX IF NOT EXISTS idx_marcajes_asignacion ON marcajes(asignacion_id);
++
++CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique ON usuarios(documento) WHERE documento IS NOT NULL AND documento <> '';
+diff -ruN a/backend/package.json b/backend/package.json
+--- a/backend/package.json	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/package.json	2026-08-12 01:32:55.339225788 +0000
+@@ -7,7 +7,8 @@
+     "start": "node src/server.js",
+     "db:init": "node src/seed/initDb.js",
+     "seed": "node src/seed/seed.js",
+-    "check": "node --check src/server.js"
++    "check": "node --check src/server.js",
++    "migrate:personal": "node src/seed/migratePersonal.js"
+   },
+   "dependencies": {
+     "bcryptjs": "^2.4.3",
+diff -ruN a/backend/src/controllers/personalController.js b/backend/src/controllers/personalController.js
+--- a/backend/src/controllers/personalController.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/controllers/personalController.js	2026-08-12 01:32:55.339606282 +0000
+@@ -0,0 +1,79 @@
++const bcrypt = require('bcryptjs');
++const { z } = require('zod');
++const pool = require('../config/db');
++
++const baseSchema = z.object({
++  nombre: z.string().trim().min(2).max(120),
++  documento: z.string().trim().max(30).optional().or(z.literal('')),
++  telefono: z.string().trim().max(40).optional().or(z.literal('')),
++  email: z.string().trim().email().max(180),
++  rol: z.enum(['admin', 'supervisor', 'guardia']),
++  activo: z.boolean().default(true)
++});
++
++const createSchema = baseSchema.extend({ password: z.string().min(8).max(120) });
++const updateSchema = baseSchema.extend({ password: z.string().min(8).max(120).optional().or(z.literal('')) });
++const nullable = (v) => String(v || '').trim() || null;
++
++async function listar(_req, res, next) {
++  try {
++    const result = await pool.query(`
++      SELECT id, nombre, documento, telefono, email, rol, activo, created_at
++      FROM usuarios
++      ORDER BY activo DESC, nombre ASC
++    `);
++    res.json(result.rows);
++  } catch (error) { next(error); }
++}
++
++async function crear(req, res, next) {
++  try {
++    const d = createSchema.parse(req.body);
++    const hash = await bcrypt.hash(d.password, 12);
++    const result = await pool.query(`
++      INSERT INTO usuarios (nombre, documento, telefono, email, password_hash, rol, activo)
++      VALUES ($1,$2,$3,$4,$5,$6,$7)
++      RETURNING id, nombre, documento, telefono, email, rol, activo, created_at
++    `,[d.nombre,nullable(d.documento),nullable(d.telefono),d.email.toLowerCase(),hash,d.rol,d.activo]);
++    res.status(201).json(result.rows[0]);
++  } catch (error) {
++    if (error.code === '23505') {
++      const msg=String(error.constraint||'').includes('documento')?'Ya existe un empleado con ese documento':'Ya existe un usuario con ese correo';
++      return res.status(409).json({error:msg});
++    }
++    next(error);
++  }
++}
++
++async function actualizar(req, res, next) {
++  try {
++    const id=Number(req.params.id);
++    if(!Number.isInteger(id)||id<=0) return res.status(400).json({error:'Empleado inválido'});
++    const d=updateSchema.parse(req.body);
++
++    if(id===Number(req.user.id)){
++      const actual=await pool.query('SELECT rol FROM usuarios WHERE id=$1',[id]);
++      if(!actual.rows[0]) return res.status(404).json({error:'Empleado no encontrado'});
++      if(!d.activo) return res.status(400).json({error:'No podés desactivar tu propio usuario'});
++      if(d.rol!==actual.rows[0].rol) return res.status(400).json({error:'No podés cambiar tu propio rol'});
++    }
++
++    const hash=d.password?await bcrypt.hash(d.password,12):null;
++    const result=await pool.query(`
++      UPDATE usuarios SET nombre=$1, documento=$2, telefono=$3, email=$4, rol=$5, activo=$6,
++        password_hash=COALESCE($7,password_hash)
++      WHERE id=$8
++      RETURNING id, nombre, documento, telefono, email, rol, activo, created_at
++    `,[d.nombre,nullable(d.documento),nullable(d.telefono),d.email.toLowerCase(),d.rol,d.activo,hash,id]);
++    if(!result.rows[0]) return res.status(404).json({error:'Empleado no encontrado'});
++    res.json(result.rows[0]);
++  } catch (error) {
++    if (error.code === '23505') {
++      const msg=String(error.constraint||'').includes('documento')?'Ya existe un empleado con ese documento':'Ya existe un usuario con ese correo';
++      return res.status(409).json({error:msg});
++    }
++    next(error);
++  }
++}
++
++module.exports={listar,crear,actualizar};
+diff -ruN a/backend/src/routes/personalRoutes.js b/backend/src/routes/personalRoutes.js
+--- a/backend/src/routes/personalRoutes.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/routes/personalRoutes.js	2026-08-12 01:32:55.339651289 +0000
+@@ -0,0 +1,7 @@
++const router=require('express').Router();
++const {listar,crear,actualizar}=require('../controllers/personalController');
++const {auth,rolesPermitidos}=require('../middleware/auth');
++router.get('/',auth,rolesPermitidos('admin','supervisor'),listar);
++router.post('/',auth,rolesPermitidos('admin'),crear);
++router.put('/:id',auth,rolesPermitidos('admin'),actualizar);
++module.exports=router;
+diff -ruN a/backend/src/seed/migratePersonal.js b/backend/src/seed/migratePersonal.js
+--- a/backend/src/seed/migratePersonal.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/seed/migratePersonal.js	2026-08-12 01:32:55.339475198 +0000
+@@ -0,0 +1,21 @@
++require('dotenv').config();
++const pool = require('../config/db');
++
++async function migrate() {
++  try {
++    await pool.query(`ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS documento VARCHAR(30)`);
++    await pool.query(`
++      CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_documento_unique
++      ON usuarios(documento)
++      WHERE documento IS NOT NULL AND documento <> ''
++    `);
++    console.log('Migración de Personal aplicada correctamente.');
++  } catch (error) {
++    console.error('Error aplicando migración de Personal:', error.message);
++    process.exitCode = 1;
++  } finally {
++    await pool.end();
++  }
++}
++
++migrate();
+diff -ruN a/backend/src/server.js b/backend/src/server.js
+--- a/backend/src/server.js	2026-08-12 00:39:04.000000000 +0000
++++ b/backend/src/server.js	2026-08-12 01:32:55.339696837 +0000
+@@ -12,6 +12,7 @@
+ const serviciosRoutes = require('./routes/serviciosRoutes');
+ const guardiaRoutes = require('./routes/guardiaRoutes');
+ const marcajesRoutes = require('./routes/marcajesRoutes');
++const personalRoutes = require('./routes/personalRoutes');
+ 
+ const app = express();
+ const PORT = Number(process.env.PORT || 4400);
+@@ -51,6 +52,7 @@
+ app.use('/api/servicios', serviciosRoutes);
+ app.use('/api/guardia', guardiaRoutes);
+ app.use('/api/marcajes', marcajesRoutes);
++app.use('/api/personal', personalRoutes);
+ 
+ app.use((req, res) => {
+   res.status(404).json({ error: 'Ruta no encontrada' });
+diff -ruN a/docs/ROADMAP.md b/docs/ROADMAP.md
+--- a/docs/ROADMAP.md	2026-08-12 00:39:04.000000000 +0000
++++ b/docs/ROADMAP.md	2026-08-12 01:32:55.340216668 +0000
+@@ -1,7 +1,7 @@
+ # SecureShift Roadmap
+ 
+ ## v1.1
+-- CRUD de personal.
++- CRUD de personal. ✅
+ - CRUD de clientes y servicios.
+ - Calendario semanal de turnos.
+ - Asignaciones desde el panel.
+diff -ruN a/frontend/src/App.jsx b/frontend/src/App.jsx
+--- a/frontend/src/App.jsx	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/src/App.jsx	2026-08-12 01:32:55.340049610 +0000
+@@ -5,6 +5,7 @@
+ import AdminDashboard from './pages/AdminDashboard';
+ import Servicios from './pages/Servicios';
+ import Guardia from './pages/Guardia';
++import Personal from './pages/Personal';
+ 
+ function HomeRedirect() {
+   const { usuario } = useAuth();
+@@ -27,6 +28,15 @@
+           </ProtectedRoute>
+         }
+       />
++
++      <Route
++        path="/admin/personal"
++        element={
++          <ProtectedRoute roles={['admin', 'supervisor']}>
++            <Personal />
++          </ProtectedRoute>
++        }
++      />
+ 
+       <Route
+         path="/admin/servicios"
+diff -ruN a/frontend/src/api/cliente.js b/frontend/src/api/cliente.js
+--- a/frontend/src/api/cliente.js	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/src/api/cliente.js	2026-08-12 01:32:55.339769014 +0000
+@@ -42,5 +42,13 @@
+       body: JSON.stringify(payload)
+     }),
+ 
+-  misMarcajes: () => request('/marcajes/mios')
++  misMarcajes: () => request('/marcajes/mios'),
++
++  personal: () => request('/personal'),
++
++  crearEmpleado: (payload) =>
++    request('/personal', { method: 'POST', body: JSON.stringify(payload) }),
++
++  actualizarEmpleado: (id, payload) =>
++    request(`/personal/${id}`, { method: 'PUT', body: JSON.stringify(payload) })
+ };
+diff -ruN a/frontend/src/components/AppShell.jsx b/frontend/src/components/AppShell.jsx
+--- a/frontend/src/components/AppShell.jsx	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/src/components/AppShell.jsx	2026-08-12 01:32:55.339846188 +0000
+@@ -24,6 +24,7 @@
+       {usuario?.rol !== 'guardia' ? (
+         <nav className="admin-nav">
+           <NavLink to="/admin">Dashboard</NavLink>
++          <NavLink to="/admin/personal">Personal</NavLink>
+           <NavLink to="/admin/servicios">Servicios</NavLink>
+         </nav>
+       ) : (
+diff -ruN a/frontend/src/pages/Personal.jsx b/frontend/src/pages/Personal.jsx
+--- a/frontend/src/pages/Personal.jsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/Personal.jsx	2026-08-12 01:32:55.340002270 +0000
+@@ -0,0 +1,49 @@
++import { useEffect, useMemo, useState } from 'react';
++import AppShell from '../components/AppShell';
++import { api } from '../api/cliente';
++import { useAuth } from '../context/AuthContext';
++
++const vacio={nombre:'',documento:'',telefono:'',email:'',rol:'guardia',password:'',activo:true};
++const nombreRol={admin:'Administrador',supervisor:'Supervisor',guardia:'Guardia'};
++
++export default function Personal(){
++  const {usuario}=useAuth();
++  const puedeEditar=usuario?.rol==='admin';
++  const [personal,setPersonal]=useState([]),[form,setForm]=useState(vacio),[editando,setEditando]=useState(null);
++  const [buscar,setBuscar]=useState(''),[error,setError]=useState(''),[mensaje,setMensaje]=useState(''),[guardando,setGuardando]=useState(false);
++
++  async function cargar(){try{setPersonal(await api.personal())}catch(e){setError(e.message)}}
++  useEffect(()=>{cargar()},[]);
++
++  const filtrados=useMemo(()=>{const q=buscar.trim().toLowerCase(); if(!q)return personal; return personal.filter(p=>[p.nombre,p.documento,p.telefono,p.email,p.rol].filter(Boolean).some(v=>String(v).toLowerCase().includes(q)))},[personal,buscar]);
++  function nuevo(){setEditando(null);setForm(vacio);setError('');setMensaje('');window.scrollTo({top:0,behavior:'smooth'})}
++  function editar(p){setEditando(p.id);setForm({nombre:p.nombre||'',documento:p.documento||'',telefono:p.telefono||'',email:p.email||'',rol:p.rol,password:'',activo:Boolean(p.activo)});setError('');setMensaje('');window.scrollTo({top:0,behavior:'smooth'})}
++
++  async function guardar(e){e.preventDefault();setGuardando(true);setError('');setMensaje('');try{
++    if(editando){await api.actualizarEmpleado(editando,form);setMensaje('Empleado actualizado correctamente.')}else{if(!form.password||form.password.length<8)throw new Error('La contraseña inicial debe tener al menos 8 caracteres');await api.crearEmpleado(form);setMensaje('Empleado creado correctamente.')}
++    setForm(vacio);setEditando(null);await cargar();
++  }catch(e){setError(e.message)}finally{setGuardando(false)}}
++
++  return <AppShell>
++    <section className="page-head"><div><div className="eyebrow">ADMINISTRACIÓN</div><h1>Personal</h1><p>Usuarios, roles y acceso operativo a SecureShift.</p></div>{puedeEditar&&<button className="btn btn-primary" onClick={nuevo}>+ Nuevo empleado</button>}</section>
++    {error&&<div className="alert alert-error">{error}</div>}{mensaje&&<div className="alert alert-success">{mensaje}</div>}
++
++    {puedeEditar&&<form className="panel personal-form" onSubmit={guardar}>
++      <div className="panel-title"><div><div className="eyebrow">{editando?'EDITAR':'NUEVO'}</div><h2>{editando?'Empleado':'Alta de empleado'}</h2></div>{editando&&<button type="button" className="btn btn-light" onClick={nuevo}>Cancelar</button>}</div>
++      <div className="form-grid">
++        <label>Nombre completo<input value={form.nombre} onChange={e=>setForm({...form,nombre:e.target.value})} required/></label>
++        <label>Documento<input value={form.documento} onChange={e=>setForm({...form,documento:e.target.value})} placeholder="Ej. 43049865"/></label>
++        <label>Teléfono<input value={form.telefono} onChange={e=>setForm({...form,telefono:e.target.value})} placeholder="099..."/></label>
++        <label>Correo<input type="email" value={form.email} onChange={e=>setForm({...form,email:e.target.value})} required/></label>
++        <label>Rol<select value={form.rol} onChange={e=>setForm({...form,rol:e.target.value})}><option value="guardia">Guardia</option><option value="supervisor">Supervisor</option><option value="admin">Administrador</option></select></label>
++        <label>{editando?'Nueva contraseña (opcional)':'Contraseña inicial'}<input type="password" value={form.password} onChange={e=>setForm({...form,password:e.target.value})} required={!editando} placeholder={editando?'Dejar vacío para conservarla':'Mínimo 8 caracteres'}/></label>
++      </div>
++      <label className="check-row"><input type="checkbox" checked={form.activo} onChange={e=>setForm({...form,activo:e.target.checked})}/><span><strong>Usuario activo</strong><small>Puede iniciar sesión y recibir asignaciones.</small></span></label>
++      <button className="btn btn-primary" disabled={guardando}>{guardando?'Guardando...':editando?'Guardar cambios':'Crear empleado'}</button>
++    </form>}
++
++    <section className="panel"><div className="personal-toolbar"><div><div className="eyebrow">DIRECTORIO</div><h2>{personal.length} empleados</h2></div><input className="search-input" placeholder="Buscar nombre, documento, teléfono o correo" value={buscar} onChange={e=>setBuscar(e.target.value)}/></div>
++      <div className="people-list">{filtrados.map(p=><article className="person-card" key={p.id}><div className="person-avatar">{p.nombre.slice(0,1).toUpperCase()}</div><div className="person-main"><div className="person-title"><strong>{p.nombre}</strong><span className={`pill ${p.activo?'pill-ok':''}`}>{p.activo?'Activo':'Inactivo'}</span></div><span>{nombreRol[p.rol]}</span><small>{[p.documento,p.telefono,p.email].filter(Boolean).join(' · ')}</small></div>{puedeEditar&&<button className="btn btn-light" onClick={()=>editar(p)}>Editar</button>}</article>)}{filtrados.length===0&&<p className="muted">No hay empleados que coincidan con la búsqueda.</p>}</div>
++    </section>
++  </AppShell>
++}
+diff -ruN a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+--- a/frontend/src/styles/index.css	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/src/styles/index.css	2026-08-12 01:32:55.340114987 +0000
+@@ -285,3 +285,8 @@
+   .service-row { flex-direction: column; }
+   .service-meta { justify-content: flex-start; }
+ }
++
++
++select { border:1px solid #d8d8d0; background:white; border-radius:12px; padding:.9rem 1rem; outline:none; font:inherit; }
++select:focus { border-color:#123f33; }
++.personal-form{margin-bottom:1rem}.form-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1rem;margin:1rem 0}.check-row{display:flex;align-items:center;gap:.8rem;padding:1rem;background:#f8f4ed;border-radius:14px;margin-bottom:1rem}.check-row input{width:18px;height:18px}.check-row span{display:grid;gap:.15rem}.check-row small{color:#7b8783;font-weight:500}.personal-toolbar{display:flex;justify-content:space-between;align-items:end;gap:1rem;margin-bottom:1rem}.search-input{width:min(430px,100%)}.people-list{display:grid;gap:.7rem}.person-card{display:grid;grid-template-columns:auto 1fr auto;gap:1rem;align-items:center;border:1px solid #ece7e0;border-radius:16px;padding:1rem}.person-avatar{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:#123f33;color:white;font-weight:900;font-size:1.15rem}.person-main{display:grid;gap:.2rem;min-width:0}.person-main>span{color:#586761;font-weight:700}.person-main small{color:#7c8582;overflow-wrap:anywhere}.person-title{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}@media(max-width:700px){.form-grid{grid-template-columns:1fr}.personal-toolbar{align-items:stretch;flex-direction:column}.person-card{grid-template-columns:auto 1fr}.person-card>.btn{grid-column:1/-1}}
