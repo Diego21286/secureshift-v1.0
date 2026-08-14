@@ -10,3 +10,10 @@ coverage/
 
 backend/uploads/incidencias/*
 !backend/uploads/incidencias/.gitkeep
+
+# Backups y temporales
+*.backup
+*.backup-*
+*.bak
+*.tmp
+*~
