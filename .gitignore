@@ -17,3 +17,10 @@ backend/uploads/incidencias/*
 *.bak
 *.tmp
 *~
+
+# Backups y temporales
+*.backup
+*.backup-*
+*.bak
+*.tmp
+*~
