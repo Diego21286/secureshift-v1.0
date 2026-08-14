@@ -1,0 +1,2425 @@
+diff -ruN '--exclude=.git' a/backend/database/schema.sql b/backend/database/schema.sql
+--- a/backend/database/schema.sql	2026-08-13 19:05:55.423157683 +0000
++++ b/backend/database/schema.sql	2026-08-13 19:59:39.737338500 +0000
+@@ -108,3 +108,69 @@
+ 
+ CREATE INDEX IF NOT EXISTS idx_incidencias_servicio_created
+   ON incidencias(servicio_id, created_at DESC);
++
++
++CREATE TABLE IF NOT EXISTS rondas (
++  id BIGSERIAL PRIMARY KEY,
++  servicio_id BIGINT NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
++  nombre VARCHAR(160) NOT NULL,
++  descripcion TEXT,
++  orden_obligatorio BOOLEAN NOT NULL DEFAULT TRUE,
++  activa BOOLEAN NOT NULL DEFAULT TRUE,
++  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
++);
++
++CREATE TABLE IF NOT EXISTS ronda_puntos (
++  id BIGSERIAL PRIMARY KEY,
++  ronda_id BIGINT NOT NULL REFERENCES rondas(id) ON DELETE CASCADE,
++  nombre VARCHAR(160) NOT NULL,
++  descripcion TEXT,
++  orden INTEGER NOT NULL CHECK (orden > 0),
++  codigo_qr VARCHAR(120) UNIQUE NOT NULL,
++  latitud NUMERIC(10,7),
++  longitud NUMERIC(10,7),
++  radio_metros INTEGER NOT NULL DEFAULT 80 CHECK (radio_metros BETWEEN 10 AND 1000),
++  activo BOOLEAN NOT NULL DEFAULT TRUE,
++  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++  UNIQUE (ronda_id, orden)
++);
++
++CREATE TABLE IF NOT EXISTS ronda_ejecuciones (
++  id BIGSERIAL PRIMARY KEY,
++  ronda_id BIGINT NOT NULL REFERENCES rondas(id) ON DELETE RESTRICT,
++  asignacion_id BIGINT NOT NULL REFERENCES asignaciones(id) ON DELETE CASCADE,
++  usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
++  estado VARCHAR(20) NOT NULL DEFAULT 'en_curso'
++    CHECK (estado IN ('en_curso', 'completada', 'cancelada')),
++  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++  completed_at TIMESTAMPTZ
++);
++
++CREATE TABLE IF NOT EXISTS ronda_lecturas (
++  id BIGSERIAL PRIMARY KEY,
++  ejecucion_id BIGINT NOT NULL REFERENCES ronda_ejecuciones(id) ON DELETE CASCADE,
++  punto_id BIGINT NOT NULL REFERENCES ronda_puntos(id) ON DELETE RESTRICT,
++  usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
++  latitud NUMERIC(10,7),
++  longitud NUMERIC(10,7),
++  precision_metros NUMERIC(10,2),
++  distancia_punto_metros NUMERIC(12,2),
++  dentro_radio BOOLEAN,
++  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++  UNIQUE (ejecucion_id, punto_id)
++);
++
++CREATE INDEX IF NOT EXISTS idx_rondas_servicio_activa
++  ON rondas(servicio_id, activa);
++
++CREATE INDEX IF NOT EXISTS idx_ronda_puntos_ronda_orden
++  ON ronda_puntos(ronda_id, orden);
++
++CREATE INDEX IF NOT EXISTS idx_ronda_ejecuciones_usuario_estado
++  ON ronda_ejecuciones(usuario_id, estado, started_at DESC);
++
++CREATE INDEX IF NOT EXISTS idx_ronda_ejecuciones_asignacion
++  ON ronda_ejecuciones(asignacion_id, started_at DESC);
++
++CREATE INDEX IF NOT EXISTS idx_ronda_lecturas_ejecucion
++  ON ronda_lecturas(ejecucion_id, created_at);
+diff -ruN '--exclude=.git' a/backend/package.json b/backend/package.json
+--- a/backend/package.json	2026-08-13 19:05:55.422865235 +0000
++++ b/backend/package.json	2026-08-13 19:59:39.736491026 +0000
+@@ -10,7 +10,8 @@
+     "check": "node --check src/server.js",
+     "migrate:personal": "node src/seed/migratePersonal.js",
+     "migrate:clientes": "node src/seed/migrateClientes.js",
+-    "migrate:incidencias": "node src/seed/migrateIncidencias.js"
++    "migrate:incidencias": "node src/seed/migrateIncidencias.js",
++    "migrate:rondas": "node src/seed/migrateRondas.js"
+   },
+   "dependencies": {
+     "bcryptjs": "^2.4.3",
+diff -ruN '--exclude=.git' a/backend/src/controllers/rondasController.js b/backend/src/controllers/rondasController.js
+--- a/backend/src/controllers/rondasController.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/controllers/rondasController.js	2026-08-13 19:59:39.738372479 +0000
+@@ -0,0 +1,977 @@
++const crypto = require('crypto');
++const { z } = require('zod');
++const pool = require('../config/db');
++const { distanciaMetros } = require('../utils/geo');
++
++const rondaSchema = z.object({
++  servicio_id: z.coerce.number().int().positive(),
++  nombre: z.string().trim().min(2).max(160),
++  descripcion: z.string().trim().max(3000).optional().or(z.literal('')),
++  orden_obligatorio: z.boolean().default(true),
++  activa: z.boolean().default(true)
++});
++
++const puntoSchema = z.object({
++  ronda_id: z.coerce.number().int().positive(),
++  nombre: z.string().trim().min(2).max(160),
++  descripcion: z.string().trim().max(2000).optional().or(z.literal('')),
++  orden: z.coerce.number().int().positive(),
++  latitud: z.union([z.coerce.number().min(-90).max(90), z.literal(''), z.null()]).optional(),
++  longitud: z.union([z.coerce.number().min(-180).max(180), z.literal(''), z.null()]).optional(),
++  radio_metros: z.coerce.number().int().min(10).max(1000),
++  activo: z.boolean().default(true)
++});
++
++const escaneoSchema = z.object({
++  ejecucionId: z.coerce.number().int().positive(),
++  codigo: z.string().trim().min(4).max(300),
++  latitud: z.coerce.number().min(-90).max(90).optional(),
++  longitud: z.coerce.number().min(-180).max(180).optional(),
++  precisionMetros: z.coerce.number().min(0).optional()
++});
++
++function nullableNumero(valor) {
++  if (valor === '' || valor === null || valor === undefined) return null;
++  return Number(valor);
++}
++
++function payloadQR(codigo) {
++  return `SECURESHIFT:PUNTO:${codigo}`;
++}
++
++function extraerCodigo(valor) {
++  const texto = String(valor || '').trim();
++  const prefijo = 'SECURESHIFT:PUNTO:';
++  return texto.startsWith(prefijo) ? texto.slice(prefijo.length) : texto;
++}
++
++async function asignacionOperativa(usuarioId) {
++  const result = await pool.query(
++    `
++    SELECT
++      a.id,
++      a.servicio_id,
++      a.fecha::text AS fecha,
++      a.estado,
++      s.nombre AS servicio,
++      c.nombre AS cliente,
++      t.nombre AS turno,
++      LEFT(t.hora_inicio::text, 5) AS hora_inicio,
++      LEFT(t.hora_fin::text, 5) AS hora_fin
++    FROM asignaciones a
++    JOIN servicios s ON s.id = a.servicio_id
++    JOIN clientes c ON c.id = s.cliente_id
++    JOIN turnos t ON t.id = a.turno_id
++    WHERE a.usuario_id = $1
++      AND a.estado NOT IN ('cancelado', 'ausente', 'finalizado')
++      AND (
++        a.fecha = CURRENT_DATE
++        OR (
++          a.fecha = CURRENT_DATE - 1
++          AND t.hora_fin <= t.hora_inicio
++          AND CURRENT_TIME < t.hora_fin
++        )
++      )
++    ORDER BY
++      CASE WHEN a.fecha = CURRENT_DATE - 1 THEN 0 ELSE 1 END,
++      t.hora_inicio
++    LIMIT 1
++    `,
++    [usuarioId]
++  );
++
++  return result.rows[0] || null;
++}
++
++async function listar(req, res, next) {
++  try {
++    const result = await pool.query(`
++      SELECT
++        r.id,
++        r.servicio_id,
++        r.nombre,
++        r.descripcion,
++        r.orden_obligatorio,
++        r.activa,
++        r.created_at,
++        s.nombre AS servicio,
++        s.direccion,
++        s.latitud AS servicio_latitud,
++        s.longitud AS servicio_longitud,
++        c.nombre AS cliente,
++        COUNT(p.id)::int AS puntos,
++        COUNT(p.id) FILTER (WHERE p.activo)::int AS puntos_activos
++      FROM rondas r
++      JOIN servicios s ON s.id = r.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      LEFT JOIN ronda_puntos p ON p.ronda_id = r.id
++      GROUP BY r.id, s.id, c.id
++      ORDER BY r.activa DESC, c.nombre, s.nombre, r.nombre
++    `);
++
++    return res.json(result.rows);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function crearRonda(req, res, next) {
++  try {
++    const datos = rondaSchema.parse(req.body);
++
++    const servicio = await pool.query(
++      `SELECT id, activo FROM servicios WHERE id = $1`,
++      [datos.servicio_id]
++    );
++
++    if (!servicio.rows[0]) {
++      return res.status(404).json({ error: 'Servicio no encontrado' });
++    }
++
++    if (datos.activa && !servicio.rows[0].activo) {
++      return res.status(400).json({ error: 'No podés activar una ronda de un servicio inactivo' });
++    }
++
++    const result = await pool.query(
++      `
++      INSERT INTO rondas (
++        servicio_id, nombre, descripcion, orden_obligatorio, activa
++      )
++      VALUES ($1,$2,$3,$4,$5)
++      RETURNING *
++      `,
++      [
++        datos.servicio_id,
++        datos.nombre,
++        datos.descripcion || null,
++        datos.orden_obligatorio,
++        datos.activa
++      ]
++    );
++
++    return res.status(201).json(result.rows[0]);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function actualizarRonda(req, res, next) {
++  try {
++    const id = Number(req.params.id);
++    if (!Number.isInteger(id) || id <= 0) {
++      return res.status(400).json({ error: 'Ronda inválida' });
++    }
++
++    const datos = rondaSchema.parse(req.body);
++
++    if (!datos.activa) {
++      const abierta = await pool.query(
++        `
++        SELECT 1
++        FROM ronda_ejecuciones
++        WHERE ronda_id = $1
++          AND estado = 'en_curso'
++        LIMIT 1
++        `,
++        [id]
++      );
++
++      if (abierta.rows[0]) {
++        return res.status(400).json({
++          error: 'No podés desactivar una ronda que está siendo ejecutada'
++        });
++      }
++    }
++
++    const result = await pool.query(
++      `
++      UPDATE rondas
++      SET
++        servicio_id = $1,
++        nombre = $2,
++        descripcion = $3,
++        orden_obligatorio = $4,
++        activa = $5
++      WHERE id = $6
++      RETURNING *
++      `,
++      [
++        datos.servicio_id,
++        datos.nombre,
++        datos.descripcion || null,
++        datos.orden_obligatorio,
++        datos.activa,
++        id
++      ]
++    );
++
++    if (!result.rows[0]) {
++      return res.status(404).json({ error: 'Ronda no encontrada' });
++    }
++
++    return res.json(result.rows[0]);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function listarPuntos(req, res, next) {
++  try {
++    const rondaId = Number(req.params.rondaId);
++    if (!Number.isInteger(rondaId) || rondaId <= 0) {
++      return res.status(400).json({ error: 'Ronda inválida' });
++    }
++
++    const result = await pool.query(
++      `
++      SELECT
++        p.id,
++        p.ronda_id,
++        p.nombre,
++        p.descripcion,
++        p.orden,
++        p.codigo_qr,
++        p.latitud,
++        p.longitud,
++        p.radio_metros,
++        p.activo,
++        r.nombre AS ronda,
++        r.servicio_id,
++        s.nombre AS servicio,
++        c.nombre AS cliente
++      FROM ronda_puntos p
++      JOIN rondas r ON r.id = p.ronda_id
++      JOIN servicios s ON s.id = r.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      WHERE p.ronda_id = $1
++      ORDER BY p.orden
++      `,
++      [rondaId]
++    );
++
++    return res.json(
++      result.rows.map((p) => ({
++        ...p,
++        qr_payload: payloadQR(p.codigo_qr)
++      }))
++    );
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function crearPunto(req, res, next) {
++  try {
++    const datos = puntoSchema.parse(req.body);
++
++    const ronda = await pool.query(
++      `
++      SELECT r.id, r.activa, s.activo AS servicio_activo
++      FROM rondas r
++      JOIN servicios s ON s.id = r.servicio_id
++      WHERE r.id = $1
++      `,
++      [datos.ronda_id]
++    );
++
++    if (!ronda.rows[0]) {
++      return res.status(404).json({ error: 'Ronda no encontrada' });
++    }
++
++    const codigo = crypto.randomUUID();
++
++    const result = await pool.query(
++      `
++      INSERT INTO ronda_puntos (
++        ronda_id,
++        nombre,
++        descripcion,
++        orden,
++        codigo_qr,
++        latitud,
++        longitud,
++        radio_metros,
++        activo
++      )
++      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
++      RETURNING *
++      `,
++      [
++        datos.ronda_id,
++        datos.nombre,
++        datos.descripcion || null,
++        datos.orden,
++        codigo,
++        nullableNumero(datos.latitud),
++        nullableNumero(datos.longitud),
++        datos.radio_metros,
++        datos.activo
++      ]
++    );
++
++    return res.status(201).json({
++      ...result.rows[0],
++      qr_payload: payloadQR(codigo)
++    });
++  } catch (error) {
++    if (error.code === '23505') {
++      return res.status(409).json({
++        error: 'Ya existe un punto con ese número de orden en la ronda'
++      });
++    }
++    next(error);
++  }
++}
++
++async function actualizarPunto(req, res, next) {
++  try {
++    const id = Number(req.params.id);
++    if (!Number.isInteger(id) || id <= 0) {
++      return res.status(400).json({ error: 'Punto inválido' });
++    }
++
++    const datos = puntoSchema.parse(req.body);
++
++    const result = await pool.query(
++      `
++      UPDATE ronda_puntos
++      SET
++        ronda_id = $1,
++        nombre = $2,
++        descripcion = $3,
++        orden = $4,
++        latitud = $5,
++        longitud = $6,
++        radio_metros = $7,
++        activo = $8
++      WHERE id = $9
++      RETURNING *
++      `,
++      [
++        datos.ronda_id,
++        datos.nombre,
++        datos.descripcion || null,
++        datos.orden,
++        nullableNumero(datos.latitud),
++        nullableNumero(datos.longitud),
++        datos.radio_metros,
++        datos.activo,
++        id
++      ]
++    );
++
++    if (!result.rows[0]) {
++      return res.status(404).json({ error: 'Punto no encontrado' });
++    }
++
++    return res.json({
++      ...result.rows[0],
++      qr_payload: payloadQR(result.rows[0].codigo_qr)
++    });
++  } catch (error) {
++    if (error.code === '23505') {
++      return res.status(409).json({
++        error: 'Ya existe un punto con ese número de orden en la ronda'
++      });
++    }
++    next(error);
++  }
++}
++
++async function disponiblesGuardia(req, res, next) {
++  try {
++    const asignacion = await asignacionOperativa(req.user.id);
++
++    if (!asignacion) {
++      return res.json({
++        asignacion: null,
++        rondas: [],
++        ejecucion: null
++      });
++    }
++
++    const [rondas, ejecucion] = await Promise.all([
++      pool.query(
++        `
++        SELECT
++          r.id,
++          r.nombre,
++          r.descripcion,
++          r.orden_obligatorio,
++          r.servicio_id,
++          COUNT(p.id) FILTER (WHERE p.activo)::int AS puntos
++        FROM rondas r
++        LEFT JOIN ronda_puntos p ON p.ronda_id = r.id
++        WHERE r.servicio_id = $1
++          AND r.activa = TRUE
++        GROUP BY r.id
++        HAVING COUNT(p.id) FILTER (WHERE p.activo) > 0
++        ORDER BY r.nombre
++        `,
++        [asignacion.servicio_id]
++      ),
++      pool.query(
++        `
++        SELECT
++          e.id,
++          e.ronda_id,
++          e.asignacion_id,
++          e.estado,
++          e.started_at,
++          r.nombre AS ronda,
++          r.orden_obligatorio,
++          COUNT(p.id) FILTER (WHERE p.activo)::int AS total_puntos,
++          COUNT(l.id)::int AS puntos_realizados
++        FROM ronda_ejecuciones e
++        JOIN rondas r ON r.id = e.ronda_id
++        LEFT JOIN ronda_puntos p ON p.ronda_id = r.id
++        LEFT JOIN ronda_lecturas l
++          ON l.ejecucion_id = e.id
++          AND l.punto_id = p.id
++        WHERE e.usuario_id = $1
++          AND e.estado = 'en_curso'
++        GROUP BY e.id, r.id
++        ORDER BY e.started_at DESC
++        LIMIT 1
++        `,
++        [req.user.id]
++      )
++    ]);
++
++    return res.json({
++      asignacion,
++      rondas: rondas.rows,
++      ejecucion: ejecucion.rows[0] || null
++    });
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function detalleEjecucion(ejecucionId, usuarioId) {
++  const cabecera = await pool.query(
++    `
++    SELECT
++      e.id,
++      e.ronda_id,
++      e.asignacion_id,
++      e.usuario_id,
++      e.estado,
++      e.started_at,
++      e.completed_at,
++      r.nombre AS ronda,
++      r.descripcion,
++      r.orden_obligatorio,
++      s.nombre AS servicio,
++      c.nombre AS cliente
++    FROM ronda_ejecuciones e
++    JOIN rondas r ON r.id = e.ronda_id
++    JOIN servicios s ON s.id = r.servicio_id
++    JOIN clientes c ON c.id = s.cliente_id
++    WHERE e.id = $1
++      AND e.usuario_id = $2
++    `,
++    [ejecucionId, usuarioId]
++  );
++
++  if (!cabecera.rows[0]) return null;
++
++  const puntos = await pool.query(
++    `
++    SELECT
++      p.id,
++      p.nombre,
++      p.descripcion,
++      p.orden,
++      p.latitud,
++      p.longitud,
++      p.radio_metros,
++      p.activo,
++      l.id AS lectura_id,
++      l.created_at AS leido_at,
++      l.distancia_punto_metros,
++      l.dentro_radio
++    FROM ronda_puntos p
++    LEFT JOIN ronda_lecturas l
++      ON l.punto_id = p.id
++      AND l.ejecucion_id = $1
++    WHERE p.ronda_id = $2
++      AND p.activo = TRUE
++    ORDER BY p.orden
++    `,
++    [ejecucionId, cabecera.rows[0].ronda_id]
++  );
++
++  return {
++    ...cabecera.rows[0],
++    puntos: puntos.rows
++  };
++}
++
++async function ejecucionActual(req, res, next) {
++  try {
++    const result = await pool.query(
++      `
++      SELECT id
++      FROM ronda_ejecuciones
++      WHERE usuario_id = $1
++        AND estado = 'en_curso'
++      ORDER BY started_at DESC
++      LIMIT 1
++      `,
++      [req.user.id]
++    );
++
++    if (!result.rows[0]) {
++      return res.json(null);
++    }
++
++    return res.json(await detalleEjecucion(result.rows[0].id, req.user.id));
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function iniciarRonda(req, res, next) {
++  try {
++    const rondaId = Number(req.params.rondaId);
++    if (!Number.isInteger(rondaId) || rondaId <= 0) {
++      return res.status(400).json({ error: 'Ronda inválida' });
++    }
++
++    const asignacion = await asignacionOperativa(req.user.id);
++    if (!asignacion) {
++      return res.status(400).json({
++        error: 'Necesitás un servicio operativo para iniciar una ronda'
++      });
++    }
++
++    const abierta = await pool.query(
++      `
++      SELECT id
++      FROM ronda_ejecuciones
++      WHERE usuario_id = $1
++        AND estado = 'en_curso'
++      LIMIT 1
++      `,
++      [req.user.id]
++    );
++
++    if (abierta.rows[0]) {
++      return res.status(409).json({
++        error: 'Ya tenés una ronda en curso. Completala antes de iniciar otra.'
++      });
++    }
++
++    const ronda = await pool.query(
++      `
++      SELECT
++        r.id,
++        r.servicio_id,
++        r.activa,
++        COUNT(p.id) FILTER (WHERE p.activo)::int AS puntos
++      FROM rondas r
++      LEFT JOIN ronda_puntos p ON p.ronda_id = r.id
++      WHERE r.id = $1
++      GROUP BY r.id
++      `,
++      [rondaId]
++    );
++
++    const item = ronda.rows[0];
++
++    if (!item || !item.activa) {
++      return res.status(404).json({ error: 'Ronda activa no encontrada' });
++    }
++
++    if (Number(item.servicio_id) !== Number(asignacion.servicio_id)) {
++      return res.status(403).json({
++        error: 'La ronda no pertenece a tu servicio actual'
++      });
++    }
++
++    if (Number(item.puntos) === 0) {
++      return res.status(400).json({
++        error: 'La ronda no tiene puntos de control activos'
++      });
++    }
++
++    const result = await pool.query(
++      `
++      INSERT INTO ronda_ejecuciones (
++        ronda_id,
++        asignacion_id,
++        usuario_id,
++        estado
++      )
++      VALUES ($1,$2,$3,'en_curso')
++      RETURNING id
++      `,
++      [rondaId, asignacion.id, req.user.id]
++    );
++
++    return res.status(201).json(
++      await detalleEjecucion(result.rows[0].id, req.user.id)
++    );
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function escanearPunto(req, res, next) {
++  const client = await pool.connect();
++
++  try {
++    const datos = escaneoSchema.parse(req.body);
++    const codigo = extraerCodigo(datos.codigo);
++
++    await client.query('BEGIN');
++
++    const ejecucion = await client.query(
++      `
++      SELECT
++        e.id,
++        e.ronda_id,
++        e.estado,
++        r.orden_obligatorio
++      FROM ronda_ejecuciones e
++      JOIN rondas r ON r.id = e.ronda_id
++      WHERE e.id = $1
++        AND e.usuario_id = $2
++      FOR UPDATE
++      `,
++      [datos.ejecucionId, req.user.id]
++    );
++
++    const ejec = ejecucion.rows[0];
++
++    if (!ejec || ejec.estado !== 'en_curso') {
++      await client.query('ROLLBACK');
++      return res.status(400).json({ error: 'No existe una ronda activa para este escaneo' });
++    }
++
++    const punto = await client.query(
++      `
++      SELECT
++        id,
++        ronda_id,
++        nombre,
++        orden,
++        latitud,
++        longitud,
++        radio_metros,
++        activo
++      FROM ronda_puntos
++      WHERE codigo_qr = $1
++      `,
++      [codigo]
++    );
++
++    const p = punto.rows[0];
++
++    if (!p || !p.activo || Number(p.ronda_id) !== Number(ejec.ronda_id)) {
++      await client.query('ROLLBACK');
++      return res.status(400).json({
++        error: 'El QR no corresponde a un punto activo de esta ronda'
++      });
++    }
++
++    const yaLeido = await client.query(
++      `
++      SELECT 1
++      FROM ronda_lecturas
++      WHERE ejecucion_id = $1
++        AND punto_id = $2
++      LIMIT 1
++      `,
++      [ejec.id, p.id]
++    );
++
++    if (yaLeido.rows[0]) {
++      await client.query('ROLLBACK');
++      return res.status(409).json({
++        error: 'Este punto ya fue registrado en la ronda actual'
++      });
++    }
++
++    if (ejec.orden_obligatorio) {
++      const siguiente = await client.query(
++        `
++        SELECT p.id, p.nombre, p.orden
++        FROM ronda_puntos p
++        LEFT JOIN ronda_lecturas l
++          ON l.punto_id = p.id
++          AND l.ejecucion_id = $1
++        WHERE p.ronda_id = $2
++          AND p.activo = TRUE
++          AND l.id IS NULL
++        ORDER BY p.orden
++        LIMIT 1
++        `,
++        [ejec.id, ejec.ronda_id]
++      );
++
++      if (siguiente.rows[0] && Number(siguiente.rows[0].id) !== Number(p.id)) {
++        await client.query('ROLLBACK');
++        return res.status(409).json({
++          error: `Debés registrar primero el punto ${siguiente.rows[0].orden}: ${siguiente.rows[0].nombre}`
++        });
++      }
++    }
++
++    let distancia = null;
++    let dentroRadio = null;
++
++    const puntoTieneGps = p.latitud !== null && p.longitud !== null;
++
++    if (puntoTieneGps) {
++      if (datos.latitud === undefined || datos.longitud === undefined) {
++        await client.query('ROLLBACK');
++        return res.status(400).json({
++          error: 'Este punto exige ubicación GPS para validar el escaneo'
++        });
++      }
++
++      distancia = distanciaMetros(
++        Number(datos.latitud),
++        Number(datos.longitud),
++        Number(p.latitud),
++        Number(p.longitud)
++      );
++
++      dentroRadio = distancia <= Number(p.radio_metros);
++
++      if (!dentroRadio) {
++        await client.query('ROLLBACK');
++        return res.status(403).json({
++          error: `Estás a ${Math.round(distancia)} m del punto. El radio permitido es ${p.radio_metros} m.`
++        });
++      }
++    }
++
++    await client.query(
++      `
++      INSERT INTO ronda_lecturas (
++        ejecucion_id,
++        punto_id,
++        usuario_id,
++        latitud,
++        longitud,
++        precision_metros,
++        distancia_punto_metros,
++        dentro_radio
++      )
++      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
++      `,
++      [
++        ejec.id,
++        p.id,
++        req.user.id,
++        datos.latitud ?? null,
++        datos.longitud ?? null,
++        datos.precisionMetros ?? null,
++        distancia,
++        dentroRadio
++      ]
++    );
++
++    const pendientes = await client.query(
++      `
++      SELECT COUNT(*)::int AS pendientes
++      FROM ronda_puntos p
++      LEFT JOIN ronda_lecturas l
++        ON l.punto_id = p.id
++        AND l.ejecucion_id = $1
++      WHERE p.ronda_id = $2
++        AND p.activo = TRUE
++        AND l.id IS NULL
++      `,
++      [ejec.id, ejec.ronda_id]
++    );
++
++    const completada = Number(pendientes.rows[0].pendientes) === 0;
++
++    if (completada) {
++      await client.query(
++        `
++        UPDATE ronda_ejecuciones
++        SET
++          estado = 'completada',
++          completed_at = NOW()
++        WHERE id = $1
++        `,
++        [ejec.id]
++      );
++    }
++
++    await client.query('COMMIT');
++
++    const detalle = await detalleEjecucion(ejec.id, req.user.id);
++
++    return res.status(201).json({
++      mensaje: completada
++        ? 'Punto registrado. Ronda completada.'
++        : `Punto ${p.orden} registrado correctamente.`,
++      punto: p.nombre,
++      distanciaMetros: distancia === null ? null : Math.round(distancia),
++      completada,
++      ejecucion: detalle
++    });
++  } catch (error) {
++    await client.query('ROLLBACK').catch(() => {});
++    if (error.code === '23505') {
++      return res.status(409).json({ error: 'Ese punto ya fue registrado' });
++    }
++    next(error);
++  } finally {
++    client.release();
++  }
++}
++
++async function ejecuciones(req, res, next) {
++  try {
++    const desde = String(req.query.desde || '').trim();
++    const hasta = String(req.query.hasta || '').trim();
++
++    const valores = [];
++    const condiciones = [];
++
++    if (desde) {
++      valores.push(desde);
++      condiciones.push(`e.started_at::date >= $${valores.length}::date`);
++    }
++
++    if (hasta) {
++      valores.push(hasta);
++      condiciones.push(`e.started_at::date <= $${valores.length}::date`);
++    }
++
++    const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
++
++    const result = await pool.query(
++      `
++      SELECT
++        e.id,
++        e.estado,
++        e.started_at,
++        e.completed_at,
++        e.usuario_id,
++        u.nombre AS guardia,
++        r.id AS ronda_id,
++        r.nombre AS ronda,
++        s.nombre AS servicio,
++        c.nombre AS cliente,
++        COUNT(p.id) FILTER (WHERE p.activo)::int AS total_puntos,
++        COUNT(l.id)::int AS puntos_realizados,
++        EXTRACT(
++          EPOCH FROM (COALESCE(e.completed_at, NOW()) - e.started_at)
++        )::int AS duracion_segundos
++      FROM ronda_ejecuciones e
++      JOIN usuarios u ON u.id = e.usuario_id
++      JOIN rondas r ON r.id = e.ronda_id
++      JOIN servicios s ON s.id = r.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      LEFT JOIN ronda_puntos p ON p.ronda_id = r.id
++      LEFT JOIN ronda_lecturas l
++        ON l.ejecucion_id = e.id
++        AND l.punto_id = p.id
++      ${where}
++      GROUP BY e.id, u.id, r.id, s.id, c.id
++      ORDER BY e.started_at DESC
++      LIMIT 250
++      `,
++      valores
++    );
++
++    return res.json(result.rows);
++  } catch (error) {
++    next(error);
++  }
++}
++
++async function detalleEjecucionAdmin(req, res, next) {
++  try {
++    const id = Number(req.params.id);
++    if (!Number.isInteger(id) || id <= 0) {
++      return res.status(400).json({ error: 'Ejecución inválida' });
++    }
++
++    const result = await pool.query(
++      `
++      SELECT
++        e.id,
++        e.estado,
++        e.started_at,
++        e.completed_at,
++        u.nombre AS guardia,
++        r.nombre AS ronda,
++        s.nombre AS servicio,
++        c.nombre AS cliente,
++        p.id AS punto_id,
++        p.nombre AS punto,
++        p.orden,
++        l.created_at AS leido_at,
++        l.latitud,
++        l.longitud,
++        l.distancia_punto_metros,
++        l.dentro_radio
++      FROM ronda_ejecuciones e
++      JOIN usuarios u ON u.id = e.usuario_id
++      JOIN rondas r ON r.id = e.ronda_id
++      JOIN servicios s ON s.id = r.servicio_id
++      JOIN clientes c ON c.id = s.cliente_id
++      JOIN ronda_puntos p ON p.ronda_id = r.id AND p.activo = TRUE
++      LEFT JOIN ronda_lecturas l
++        ON l.ejecucion_id = e.id
++        AND l.punto_id = p.id
++      WHERE e.id = $1
++      ORDER BY p.orden
++      `,
++      [id]
++    );
++
++    if (!result.rows.length) {
++      return res.status(404).json({ error: 'Ejecución no encontrada' });
++    }
++
++    const primera = result.rows[0];
++
++    return res.json({
++      id: primera.id,
++      estado: primera.estado,
++      started_at: primera.started_at,
++      completed_at: primera.completed_at,
++      guardia: primera.guardia,
++      ronda: primera.ronda,
++      servicio: primera.servicio,
++      cliente: primera.cliente,
++      puntos: result.rows.map((fila) => ({
++        id: fila.punto_id,
++        nombre: fila.punto,
++        orden: fila.orden,
++        leido_at: fila.leido_at,
++        latitud: fila.latitud,
++        longitud: fila.longitud,
++        distancia_punto_metros: fila.distancia_punto_metros,
++        dentro_radio: fila.dentro_radio
++      }))
++    });
++  } catch (error) {
++    next(error);
++  }
++}
++
++module.exports = {
++  listar,
++  crearRonda,
++  actualizarRonda,
++  listarPuntos,
++  crearPunto,
++  actualizarPunto,
++  disponiblesGuardia,
++  ejecucionActual,
++  iniciarRonda,
++  escanearPunto,
++  ejecuciones,
++  detalleEjecucionAdmin
++};
+diff -ruN '--exclude=.git' a/backend/src/routes/rondasRoutes.js b/backend/src/routes/rondasRoutes.js
+--- a/backend/src/routes/rondasRoutes.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/routes/rondasRoutes.js	2026-08-13 19:59:39.738708841 +0000
+@@ -0,0 +1,85 @@
++const router = require('express').Router();
++const {
++  listar,
++  crearRonda,
++  actualizarRonda,
++  listarPuntos,
++  crearPunto,
++  actualizarPunto,
++  disponiblesGuardia,
++  ejecucionActual,
++  iniciarRonda,
++  escanearPunto,
++  ejecuciones,
++  detalleEjecucionAdmin
++} = require('../controllers/rondasController');
++const { auth, rolesPermitidos } = require('../middleware/auth');
++
++router.get(
++  '/guardia/disponibles',
++  auth,
++  rolesPermitidos('guardia'),
++  disponiblesGuardia
++);
++
++router.get(
++  '/guardia/ejecucion-actual',
++  auth,
++  rolesPermitidos('guardia'),
++  ejecucionActual
++);
++
++router.post(
++  '/guardia/:rondaId/iniciar',
++  auth,
++  rolesPermitidos('guardia'),
++  iniciarRonda
++);
++
++router.post(
++  '/guardia/escanear',
++  auth,
++  rolesPermitidos('guardia'),
++  escanearPunto
++);
++
++router.get(
++  '/ejecuciones',
++  auth,
++  rolesPermitidos('admin', 'supervisor'),
++  ejecuciones
++);
++
++router.get(
++  '/ejecuciones/:id',
++  auth,
++  rolesPermitidos('admin', 'supervisor'),
++  detalleEjecucionAdmin
++);
++
++router.get(
++  '/:rondaId/puntos',
++  auth,
++  rolesPermitidos('admin', 'supervisor'),
++  listarPuntos
++);
++
++router.post(
++  '/puntos',
++  auth,
++  rolesPermitidos('admin', 'supervisor'),
++  crearPunto
++);
++
++router.put(
++  '/puntos/:id',
++  auth,
++  rolesPermitidos('admin', 'supervisor'),
++  actualizarPunto
++);
++
++router.get('/', auth, rolesPermitidos('admin', 'supervisor'), listar);
++router.post('/', auth, rolesPermitidos('admin', 'supervisor'), crearRonda);
++router.put('/:id', auth, rolesPermitidos('admin', 'supervisor'), actualizarRonda);
++
++module.exports = router;
+diff -ruN '--exclude=.git' a/backend/src/seed/migrateRondas.js b/backend/src/seed/migrateRondas.js
+--- a/backend/src/seed/migrateRondas.js	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/src/seed/migrateRondas.js	2026-08-13 19:59:39.737594014 +0000
+@@ -0,0 +1,98 @@
++require('dotenv').config();
++const pool = require('../config/db');
++
++async function migrate() {
++  try {
++    await pool.query(`
++      CREATE TABLE IF NOT EXISTS rondas (
++        id BIGSERIAL PRIMARY KEY,
++        servicio_id BIGINT NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
++        nombre VARCHAR(160) NOT NULL,
++        descripcion TEXT,
++        orden_obligatorio BOOLEAN NOT NULL DEFAULT TRUE,
++        activa BOOLEAN NOT NULL DEFAULT TRUE,
++        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
++      )
++    `);
++
++    await pool.query(`
++      CREATE TABLE IF NOT EXISTS ronda_puntos (
++        id BIGSERIAL PRIMARY KEY,
++        ronda_id BIGINT NOT NULL REFERENCES rondas(id) ON DELETE CASCADE,
++        nombre VARCHAR(160) NOT NULL,
++        descripcion TEXT,
++        orden INTEGER NOT NULL CHECK (orden > 0),
++        codigo_qr VARCHAR(120) UNIQUE NOT NULL,
++        latitud NUMERIC(10,7),
++        longitud NUMERIC(10,7),
++        radio_metros INTEGER NOT NULL DEFAULT 80 CHECK (radio_metros BETWEEN 10 AND 1000),
++        activo BOOLEAN NOT NULL DEFAULT TRUE,
++        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++        UNIQUE (ronda_id, orden)
++      )
++    `);
++
++    await pool.query(`
++      CREATE TABLE IF NOT EXISTS ronda_ejecuciones (
++        id BIGSERIAL PRIMARY KEY,
++        ronda_id BIGINT NOT NULL REFERENCES rondas(id) ON DELETE RESTRICT,
++        asignacion_id BIGINT NOT NULL REFERENCES asignaciones(id) ON DELETE CASCADE,
++        usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
++        estado VARCHAR(20) NOT NULL DEFAULT 'en_curso'
++          CHECK (estado IN ('en_curso', 'completada', 'cancelada')),
++        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++        completed_at TIMESTAMPTZ
++      )
++    `);
++
++    await pool.query(`
++      CREATE TABLE IF NOT EXISTS ronda_lecturas (
++        id BIGSERIAL PRIMARY KEY,
++        ejecucion_id BIGINT NOT NULL REFERENCES ronda_ejecuciones(id) ON DELETE CASCADE,
++        punto_id BIGINT NOT NULL REFERENCES ronda_puntos(id) ON DELETE RESTRICT,
++        usuario_id BIGINT NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
++        latitud NUMERIC(10,7),
++        longitud NUMERIC(10,7),
++        precision_metros NUMERIC(10,2),
++        distancia_punto_metros NUMERIC(12,2),
++        dentro_radio BOOLEAN,
++        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
++        UNIQUE (ejecucion_id, punto_id)
++      )
++    `);
++
++    await pool.query(`
++      CREATE INDEX IF NOT EXISTS idx_rondas_servicio_activa
++      ON rondas(servicio_id, activa)
++    `);
++
++    await pool.query(`
++      CREATE INDEX IF NOT EXISTS idx_ronda_puntos_ronda_orden
++      ON ronda_puntos(ronda_id, orden)
++    `);
++
++    await pool.query(`
++      CREATE INDEX IF NOT EXISTS idx_ronda_ejecuciones_usuario_estado
++      ON ronda_ejecuciones(usuario_id, estado, started_at DESC)
++    `);
++
++    await pool.query(`
++      CREATE INDEX IF NOT EXISTS idx_ronda_ejecuciones_asignacion
++      ON ronda_ejecuciones(asignacion_id, started_at DESC)
++    `);
++
++    await pool.query(`
++      CREATE INDEX IF NOT EXISTS idx_ronda_lecturas_ejecucion
++      ON ronda_lecturas(ejecucion_id, created_at)
++    `);
++
++    console.log('Migración de Rondas aplicada correctamente.');
++  } catch (error) {
++    console.error('Error aplicando migración de Rondas:', error.message);
++    process.exitCode = 1;
++  } finally {
++    await pool.end();
++  }
++}
++
++migrate();
+diff -ruN '--exclude=.git' a/backend/src/server.js b/backend/src/server.js
+--- a/backend/src/server.js	2026-08-13 19:05:55.424229474 +0000
++++ b/backend/src/server.js	2026-08-13 19:59:39.738999527 +0000
+@@ -18,6 +18,7 @@
+ const turnosRoutes = require('./routes/turnosRoutes');
+ const asignacionesRoutes = require('./routes/asignacionesRoutes');
+ const incidenciasRoutes = require('./routes/incidenciasRoutes');
++const rondasRoutes = require('./routes/rondasRoutes');
+ 
+ const app = express();
+ const PORT = Number(process.env.PORT || 4400);
+@@ -67,6 +68,7 @@
+ app.use('/api/turnos', turnosRoutes);
+ app.use('/api/asignaciones', asignacionesRoutes);
+ app.use('/api/incidencias', incidenciasRoutes);
++app.use('/api/rondas', rondasRoutes);
+ 
+ app.use((req, res) => {
+   res.status(404).json({ error: 'Ruta no encontrada' });
+diff -ruN '--exclude=.git' a/docs/ROADMAP.md b/docs/ROADMAP.md
+--- a/docs/ROADMAP.md	2026-08-13 19:05:55.426583453 +0000
++++ b/docs/ROADMAP.md	2026-08-13 19:59:39.741240627 +0000
+@@ -29,3 +29,5 @@
+ - Dashboard avanzado.
+ 
+ - Novedades e incidencias con GPS, foto y flujo de revisión. ✅
++
++- Rondas operativas con puntos QR, escaneo por cámara, GPS y seguimiento. ✅
+diff -ruN '--exclude=.git' a/frontend/package.json b/frontend/package.json
+--- a/frontend/package.json	2026-08-12 00:39:04.000000000 +0000
++++ b/frontend/package.json	2026-08-13 19:59:39.737078786 +0000
+@@ -11,7 +11,9 @@
+   "dependencies": {
+     "react": "^18.3.1",
+     "react-dom": "^18.3.1",
+-    "react-router-dom": "^6.28.1"
++    "react-router-dom": "^6.28.1",
++    "jsqr": "^1.4.0",
++    "qrcode": "^1.5.4"
+   },
+   "devDependencies": {
+     "@vitejs/plugin-react": "^4.3.4",
+diff -ruN '--exclude=.git' a/frontend/src/api/cliente.js b/frontend/src/api/cliente.js
+--- a/frontend/src/api/cliente.js	2026-08-13 19:27:55.030865137 +0000
++++ b/frontend/src/api/cliente.js	2026-08-13 19:59:39.739248466 +0000
+@@ -170,5 +170,58 @@
+       body: JSON.stringify(payload)
+     }),
+ 
++  rondas: () => request('/rondas'),
++
++  crearRonda: (payload) =>
++    request('/rondas', {
++      method: 'POST',
++      body: JSON.stringify(payload)
++    }),
++
++  actualizarRonda: (id, payload) =>
++    request(`/rondas/${id}`, {
++      method: 'PUT',
++      body: JSON.stringify(payload)
++    }),
++
++  puntosRonda: (rondaId) => request(`/rondas/${rondaId}/puntos`),
++
++  crearPuntoRonda: (payload) =>
++    request('/rondas/puntos', {
++      method: 'POST',
++      body: JSON.stringify(payload)
++    }),
++
++  actualizarPuntoRonda: (id, payload) =>
++    request(`/rondas/puntos/${id}`, {
++      method: 'PUT',
++      body: JSON.stringify(payload)
++    }),
++
++  rondasGuardia: () => request('/rondas/guardia/disponibles'),
++
++  ejecucionRondaActual: () => request('/rondas/guardia/ejecucion-actual'),
++
++  iniciarRonda: (rondaId) =>
++    request(`/rondas/guardia/${rondaId}/iniciar`, {
++      method: 'POST'
++    }),
++
++  escanearPuntoRonda: (payload) =>
++    request('/rondas/guardia/escanear', {
++      method: 'POST',
++      body: JSON.stringify(payload)
++    }),
++
++  ejecucionesRonda: (desde, hasta) => {
++    const params = new URLSearchParams();
++    if (desde) params.set('desde', desde);
++    if (hasta) params.set('hasta', hasta);
++    const query = params.toString();
++    return request(`/rondas/ejecuciones${query ? `?${query}` : ''}`);
++  },
++
++  detalleEjecucionRonda: (id) => request(`/rondas/ejecuciones/${id}`),
++
+   archivoUrl
+ };
+diff -ruN '--exclude=.git' a/frontend/src/pages/GuardiaRondas.jsx b/frontend/src/pages/GuardiaRondas.jsx
+--- a/frontend/src/pages/GuardiaRondas.jsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/GuardiaRondas.jsx	2026-08-13 19:59:39.740804073 +0000
+@@ -0,0 +1,393 @@
++import { useEffect, useRef, useState } from 'react';
++import jsQR from 'jsqr';
++import AppShell from '../components/AppShell';
++import { api } from '../api/cliente';
++
++function obtenerUbicacion() {
++  return new Promise((resolve, reject) => {
++    if (!navigator.geolocation) {
++      reject(new Error('Este dispositivo no dispone de geolocalización'));
++      return;
++    }
++
++    navigator.geolocation.getCurrentPosition(
++      (pos) => resolve({
++        latitud: pos.coords.latitude,
++        longitud: pos.coords.longitude,
++        precisionMetros: pos.coords.accuracy
++      }),
++      () => reject(new Error('No se pudo obtener tu ubicación GPS')),
++      {
++        enableHighAccuracy: true,
++        timeout: 12000,
++        maximumAge: 0
++      }
++    );
++  });
++}
++
++export default function GuardiaRondas() {
++  const [contexto, setContexto] = useState({
++    asignacion: null,
++    rondas: [],
++    ejecucion: null
++  });
++  const [ejecucion, setEjecucion] = useState(null);
++  const [codigoManual, setCodigoManual] = useState('');
++  const [mensaje, setMensaje] = useState('');
++  const [error, setError] = useState('');
++  const [procesando, setProcesando] = useState(false);
++  const [camaraActiva, setCamaraActiva] = useState(false);
++
++  const videoRef = useRef(null);
++  const canvasRef = useRef(null);
++  const streamRef = useRef(null);
++  const rafRef = useRef(null);
++  const detectandoRef = useRef(false);
++
++  async function cargar() {
++    try {
++      setError('');
++      const [base, actual] = await Promise.all([
++        api.rondasGuardia(),
++        api.ejecucionRondaActual()
++      ]);
++      setContexto(base);
++      setEjecucion(actual);
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  useEffect(() => {
++    cargar();
++    return () => detenerCamara();
++  }, []);
++
++  async function iniciar(rondaId) {
++    try {
++      setProcesando(true);
++      setError('');
++      setMensaje('');
++      const nueva = await api.iniciarRonda(rondaId);
++      setEjecucion(nueva);
++      setMensaje('Ronda iniciada. Escaneá el primer punto de control.');
++      await cargar();
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setProcesando(false);
++    }
++  }
++
++  function detenerCamara() {
++    if (rafRef.current) {
++      cancelAnimationFrame(rafRef.current);
++      rafRef.current = null;
++    }
++
++    if (streamRef.current) {
++      streamRef.current.getTracks().forEach((track) => track.stop());
++      streamRef.current = null;
++    }
++
++    if (videoRef.current) {
++      videoRef.current.srcObject = null;
++    }
++
++    setCamaraActiva(false);
++    detectandoRef.current = false;
++  }
++
++  async function activarCamara() {
++    try {
++      setError('');
++      setMensaje('');
++
++      if (!navigator.mediaDevices?.getUserMedia) {
++        throw new Error('El navegador no permite usar la cámara');
++      }
++
++      const stream = await navigator.mediaDevices.getUserMedia({
++        video: {
++          facingMode: { ideal: 'environment' }
++        },
++        audio: false
++      });
++
++      streamRef.current = stream;
++      const video = videoRef.current;
++      video.srcObject = stream;
++      video.setAttribute('playsinline', 'true');
++      await video.play();
++      setCamaraActiva(true);
++
++      const canvas = canvasRef.current;
++      const ctx = canvas.getContext('2d', { willReadFrequently: true });
++
++      const tick = () => {
++        if (!videoRef.current || !streamRef.current) return;
++
++        if (
++          video.readyState === video.HAVE_ENOUGH_DATA &&
++          !detectandoRef.current
++        ) {
++          canvas.width = video.videoWidth;
++          canvas.height = video.videoHeight;
++          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
++
++          const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
++          const qr = jsQR(image.data, image.width, image.height, {
++            inversionAttempts: 'dontInvert'
++          });
++
++          if (qr?.data) {
++            detectandoRef.current = true;
++            detenerCamara();
++            registrarCodigo(qr.data).finally(() => {
++              detectandoRef.current = false;
++            });
++            return;
++          }
++        }
++
++        rafRef.current = requestAnimationFrame(tick);
++      };
++
++      rafRef.current = requestAnimationFrame(tick);
++    } catch (err) {
++      detenerCamara();
++      setError(err.message);
++    }
++  }
++
++  async function registrarCodigo(codigo) {
++    if (!ejecucion) {
++      setError('Primero tenés que iniciar una ronda.');
++      return;
++    }
++
++    const valor = String(codigo || '').trim();
++    if (!valor) {
++      setError('Ingresá o escaneá un código QR.');
++      return;
++    }
++
++    setProcesando(true);
++    setError('');
++    setMensaje('');
++
++    try {
++      let ubicacion = {};
++
++      try {
++        ubicacion = await obtenerUbicacion();
++      } catch {
++        ubicacion = {};
++      }
++
++      const resultado = await api.escanearPuntoRonda({
++        ejecucionId: ejecucion.id,
++        codigo: valor,
++        ...ubicacion
++      });
++
++      setMensaje(resultado.mensaje);
++      setCodigoManual('');
++      setEjecucion(resultado.ejecucion);
++
++      if (resultado.completada) {
++        await cargar();
++      }
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setProcesando(false);
++    }
++  }
++
++  const realizados = ejecucion?.puntos?.filter((p) => p.lectura_id).length || 0;
++  const total = ejecucion?.puntos?.length || 0;
++  const siguiente = ejecucion?.puntos?.find((p) => !p.lectura_id) || null;
++  const progreso = total > 0 ? Math.round((realizados / total) * 100) : 0;
++
++  return (
++    <AppShell>
++      <section className="page-head">
++        <div>
++          <div className="eyebrow">CONTROL DE RONDAS</div>
++          <h1>Mis rondas</h1>
++          <p>Escaneá los puntos QR durante tu recorrido de vigilancia.</p>
++        </div>
++      </section>
++
++      {error && <div className="alert alert-error">{error}</div>}
++      {mensaje && <div className="alert alert-success">{mensaje}</div>}
++
++      {!contexto.asignacion ? (
++        <section className="panel">
++          <h2>Sin servicio operativo</h2>
++          <p className="muted">Cuando tengas un servicio activo hoy, acá aparecerán sus rondas.</p>
++        </section>
++      ) : (
++        <section className="panel guard-round-context">
++          <div>
++            <div className="eyebrow">SERVICIO ACTUAL</div>
++            <h2>{contexto.asignacion.servicio}</h2>
++            <p>{contexto.asignacion.cliente} · {contexto.asignacion.turno}</p>
++          </div>
++          <span className="pill pill-ok">{contexto.rondas.length} ronda(s)</span>
++        </section>
++      )}
++
++      {!ejecucion && contexto.asignacion && (
++        <section className="panel">
++          <div className="panel-title">
++            <div>
++              <div className="eyebrow">DISPONIBLES</div>
++              <h2>Elegí una ronda</h2>
++            </div>
++          </div>
++
++          <div className="guard-round-list">
++            {contexto.rondas.map((ronda) => (
++              <article className="guard-round-card" key={ronda.id}>
++                <div>
++                  <strong>{ronda.nombre}</strong>
++                  <span>{ronda.descripcion || 'Sin descripción adicional'}</span>
++                  <small>
++                    {ronda.puntos} puntos · {ronda.orden_obligatorio ? 'orden obligatorio' : 'orden libre'}
++                  </small>
++                </div>
++                <button
++                  className="btn btn-primary"
++                  disabled={procesando}
++                  onClick={() => iniciar(ronda.id)}
++                >
++                  Iniciar ronda
++                </button>
++              </article>
++            ))}
++
++            {contexto.rondas.length === 0 && (
++              <p className="muted">Este servicio todavía no tiene rondas activas configuradas.</p>
++            )}
++          </div>
++        </section>
++      )}
++
++      {ejecucion && (
++        <>
++          <section className="panel">
++            <div className="round-live-head">
++              <div>
++                <div className="eyebrow">RONDA EN CURSO</div>
++                <h2>{ejecucion.ronda}</h2>
++                <p>{ejecucion.cliente} · {ejecucion.servicio}</p>
++              </div>
++              <strong>{realizados}/{total}</strong>
++            </div>
++
++            <div className="round-progress-bar">
++              <span style={{ width: `${progreso}%` }} />
++            </div>
++
++            {siguiente && (
++              <div className="next-round-point">
++                <span>Siguiente punto</span>
++                <strong>{siguiente.orden}. {siguiente.nombre}</strong>
++                <small>{siguiente.descripcion || 'Escaneá el QR instalado en este punto.'}</small>
++              </div>
++            )}
++          </section>
++
++          {ejecucion.estado === 'en_curso' && (
++            <section className="panel qr-scanner-panel">
++              <div className="panel-title">
++                <div>
++                  <div className="eyebrow">ESCÁNER QR</div>
++                  <h2>Registrar punto</h2>
++                </div>
++
++                {camaraActiva ? (
++                  <button className="btn btn-light" onClick={detenerCamara}>
++                    Cerrar cámara
++                  </button>
++                ) : (
++                  <button className="btn btn-primary" onClick={activarCamara}>
++                    Abrir cámara
++                  </button>
++                )}
++              </div>
++
++              <div className={`qr-camera ${camaraActiva ? 'active' : ''}`}>
++                <video ref={videoRef} muted />
++                <canvas ref={canvasRef} />
++                {!camaraActiva && (
++                  <div className="qr-camera-placeholder">
++                    <strong>Escaneo por cámara</strong>
++                    <span>Apuntá al QR del punto de control.</span>
++                  </div>
++                )}
++              </div>
++
++              <div className="manual-qr">
++                <div className="eyebrow">ALTERNATIVA MANUAL</div>
++                <p>Si la cámara no está disponible, escribí o pegá el código del QR.</p>
++                <div>
++                  <input
++                    value={codigoManual}
++                    onChange={(e) => setCodigoManual(e.target.value)}
++                    placeholder="SECURESHIFT:PUNTO:..."
++                  />
++                  <button
++                    className="btn btn-outline"
++                    disabled={procesando || !codigoManual.trim()}
++                    onClick={() => registrarCodigo(codigoManual)}
++                  >
++                    Validar código
++                  </button>
++                </div>
++              </div>
++            </section>
++          )}
++
++          <section className="panel">
++            <div className="eyebrow">RECORRIDO</div>
++            <h2>Puntos de control</h2>
++
++            <div className="guard-round-points">
++              {ejecucion.puntos.map((punto) => (
++                <article
++                  className={`guard-round-point ${punto.lectura_id ? 'done' : ''}`}
++                  key={punto.id}
++                >
++                  <span>{punto.lectura_id ? '✓' : punto.orden}</span>
++                  <div>
++                    <strong>{punto.nombre}</strong>
++                    <small>
++                      {punto.lectura_id
++                        ? `Registrado ${new Date(punto.leido_at).toLocaleTimeString('es-UY')}`
++                        : punto.descripcion || 'Pendiente'}
++                    </small>
++                  </div>
++                  {punto.lectura_id && punto.distancia_punto_metros != null && (
++                    <span className="pill pill-ok">
++                      {Math.round(Number(punto.distancia_punto_metros))} m
++                    </span>
++                  )}
++                </article>
++              ))}
++            </div>
++          </section>
++
++          {ejecucion.estado === 'completada' && (
++            <div className="alert alert-success">
++              Ronda completada correctamente. Todos los puntos fueron registrados.
++            </div>
++          )}
++        </>
++      )}
++    </AppShell>
++  );
++}
+diff -ruN '--exclude=.git' a/frontend/src/pages/Rondas.jsx b/frontend/src/pages/Rondas.jsx
+--- a/frontend/src/pages/Rondas.jsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/Rondas.jsx	2026-08-13 19:59:39.740368231 +0000
+@@ -0,0 +1,662 @@
++import { useEffect, useMemo, useState } from 'react';
++import QRCode from 'qrcode';
++import AppShell from '../components/AppShell';
++import { api } from '../api/cliente';
++
++const rondaVacia = {
++  servicio_id: '',
++  nombre: '',
++  descripcion: '',
++  orden_obligatorio: true,
++  activa: true
++};
++
++const puntoVacio = {
++  ronda_id: '',
++  nombre: '',
++  descripcion: '',
++  orden: 1,
++  latitud: '',
++  longitud: '',
++  radio_metros: 80,
++  activo: true
++};
++
++function hoyLocal() {
++  const fecha = new Date();
++  const y = fecha.getFullYear();
++  const m = String(fecha.getMonth() + 1).padStart(2, '0');
++  const d = String(fecha.getDate()).padStart(2, '0');
++  return `${y}-${m}-${d}`;
++}
++
++function haceDias(dias) {
++  const f = new Date();
++  f.setDate(f.getDate() - dias);
++  const y = f.getFullYear();
++  const m = String(f.getMonth() + 1).padStart(2, '0');
++  const d = String(f.getDate()).padStart(2, '0');
++  return `${y}-${m}-${d}`;
++}
++
++function duracion(segundos) {
++  const total = Number(segundos || 0);
++  const minutos = Math.floor(total / 60);
++  const horas = Math.floor(minutos / 60);
++  const resto = minutos % 60;
++  return horas > 0 ? `${horas} h ${resto} min` : `${minutos} min`;
++}
++
++export default function Rondas() {
++  const [servicios, setServicios] = useState([]);
++  const [rondas, setRondas] = useState([]);
++  const [puntos, setPuntos] = useState([]);
++  const [ejecuciones, setEjecuciones] = useState([]);
++  const [rondaSeleccionada, setRondaSeleccionada] = useState(null);
++  const [formRonda, setFormRonda] = useState(rondaVacia);
++  const [formPunto, setFormPunto] = useState(puntoVacio);
++  const [editandoRonda, setEditandoRonda] = useState(null);
++  const [editandoPunto, setEditandoPunto] = useState(null);
++  const [qrUrls, setQrUrls] = useState({});
++  const [detalle, setDetalle] = useState(null);
++  const [error, setError] = useState('');
++  const [mensaje, setMensaje] = useState('');
++  const [guardando, setGuardando] = useState(false);
++
++  async function cargarBase() {
++    try {
++      setError('');
++      const [listaServicios, listaRondas, listaEjecuciones] = await Promise.all([
++        api.servicios(),
++        api.rondas(),
++        api.ejecucionesRonda(haceDias(7), hoyLocal())
++      ]);
++
++      setServicios(listaServicios);
++      setRondas(listaRondas);
++      setEjecuciones(listaEjecuciones);
++
++      if (!formRonda.servicio_id) {
++        const primero = listaServicios.find((s) => s.activo);
++        if (primero) {
++          setFormRonda((actual) => ({
++            ...actual,
++            servicio_id: String(primero.id)
++          }));
++        }
++      }
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  useEffect(() => {
++    cargarBase();
++  }, []);
++
++  async function seleccionarRonda(ronda) {
++    try {
++      setRondaSeleccionada(ronda);
++      setError('');
++      const lista = await api.puntosRonda(ronda.id);
++      setPuntos(lista);
++      setFormPunto({
++        ...puntoVacio,
++        ronda_id: String(ronda.id),
++        orden: lista.length + 1
++      });
++      setEditandoPunto(null);
++
++      const pares = await Promise.all(
++        lista.map(async (punto) => {
++          try {
++            const url = await QRCode.toDataURL(punto.qr_payload, {
++              width: 220,
++              margin: 1
++            });
++            return [punto.id, url];
++          } catch {
++            return [punto.id, ''];
++          }
++        })
++      );
++
++      setQrUrls(Object.fromEntries(pares));
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  const serviciosActivos = useMemo(
++    () => servicios.filter((s) => s.activo),
++    [servicios]
++  );
++
++  const servicioRonda = useMemo(() => {
++    if (!rondaSeleccionada) return null;
++    return servicios.find(
++      (s) => String(s.id) === String(rondaSeleccionada.servicio_id)
++    ) || null;
++  }, [servicios, rondaSeleccionada]);
++
++  function nuevaRonda() {
++    const primero = serviciosActivos[0];
++    setEditandoRonda(null);
++    setFormRonda({
++      ...rondaVacia,
++      servicio_id: primero ? String(primero.id) : ''
++    });
++    setMensaje('');
++    setError('');
++  }
++
++  function editarRonda(ronda) {
++    setEditandoRonda(ronda.id);
++    setFormRonda({
++      servicio_id: String(ronda.servicio_id),
++      nombre: ronda.nombre || '',
++      descripcion: ronda.descripcion || '',
++      orden_obligatorio: Boolean(ronda.orden_obligatorio),
++      activa: Boolean(ronda.activa)
++    });
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  async function guardarRonda(evento) {
++    evento.preventDefault();
++    setGuardando(true);
++    setError('');
++    setMensaje('');
++
++    try {
++      const payload = {
++        ...formRonda,
++        servicio_id: Number(formRonda.servicio_id)
++      };
++
++      if (editandoRonda) {
++        await api.actualizarRonda(editandoRonda, payload);
++        setMensaje('Ronda actualizada correctamente.');
++      } else {
++        await api.crearRonda(payload);
++        setMensaje('Ronda creada correctamente.');
++      }
++
++      nuevaRonda();
++      await cargarBase();
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setGuardando(false);
++    }
++  }
++
++  function nuevoPunto() {
++    if (!rondaSeleccionada) return;
++    setEditandoPunto(null);
++    setFormPunto({
++      ...puntoVacio,
++      ronda_id: String(rondaSeleccionada.id),
++      orden: puntos.length + 1
++    });
++    setError('');
++    setMensaje('');
++  }
++
++  function editarPunto(punto) {
++    setEditandoPunto(punto.id);
++    setFormPunto({
++      ronda_id: String(punto.ronda_id),
++      nombre: punto.nombre || '',
++      descripcion: punto.descripcion || '',
++      orden: punto.orden,
++      latitud: punto.latitud ?? '',
++      longitud: punto.longitud ?? '',
++      radio_metros: punto.radio_metros ?? 80,
++      activo: Boolean(punto.activo)
++    });
++    window.scrollTo({ top: 0, behavior: 'smooth' });
++  }
++
++  function usarGpsServicio() {
++    if (!servicioRonda?.latitud || !servicioRonda?.longitud) {
++      setError('El servicio no tiene coordenadas GPS configuradas.');
++      return;
++    }
++
++    setFormPunto((actual) => ({
++      ...actual,
++      latitud: servicioRonda.latitud,
++      longitud: servicioRonda.longitud
++    }));
++  }
++
++  async function guardarPunto(evento) {
++    evento.preventDefault();
++    setGuardando(true);
++    setError('');
++    setMensaje('');
++
++    try {
++      const payload = {
++        ...formPunto,
++        ronda_id: Number(formPunto.ronda_id),
++        orden: Number(formPunto.orden),
++        radio_metros: Number(formPunto.radio_metros)
++      };
++
++      if (editandoPunto) {
++        await api.actualizarPuntoRonda(editandoPunto, payload);
++        setMensaje('Punto actualizado correctamente.');
++      } else {
++        await api.crearPuntoRonda(payload);
++        setMensaje('Punto de control creado. Su QR ya está disponible.');
++      }
++
++      await seleccionarRonda(rondaSeleccionada);
++    } catch (err) {
++      setError(err.message);
++    } finally {
++      setGuardando(false);
++    }
++  }
++
++  async function verDetalle(ejecucion) {
++    try {
++      setError('');
++      setDetalle(await api.detalleEjecucionRonda(ejecucion.id));
++    } catch (err) {
++      setError(err.message);
++    }
++  }
++
++  function imprimirQr(punto) {
++    const html = `
++      <html>
++        <head>
++          <title>${punto.nombre}</title>
++          <style>
++            body{font-family:Arial,sans-serif;text-align:center;padding:30px}
++            img{width:320px;height:320px}
++            h1{font-size:28px;margin-bottom:4px}
++            p{font-size:18px;margin:6px}
++            small{display:block;margin-top:18px;color:#555}
++          </style>
++        </head>
++        <body>
++          <h1>${punto.nombre}</h1>
++          <p>${rondaSeleccionada?.nombre || ''}</p>
++          <p>${rondaSeleccionada?.servicio || ''}</p>
++          <img src="${qrUrls[punto.id]}" />
++          <small>SecureShift · Punto ${punto.orden}</small>
++          <script>window.onload=()=>window.print()</script>
++        </body>
++      </html>
++    `;
++
++    const ventana = window.open('', '_blank', 'width=520,height=700');
++    if (!ventana) return;
++    ventana.document.write(html);
++    ventana.document.close();
++  }
++
++  return (
++    <AppShell>
++      <section className="page-head">
++        <div>
++          <div className="eyebrow">CONTROL OPERATIVO</div>
++          <h1>Rondas</h1>
++          <p>Configurá recorridos, puntos QR y controlá su cumplimiento.</p>
++        </div>
++        <button className="btn btn-primary" onClick={nuevaRonda}>
++          + Nueva ronda
++        </button>
++      </section>
++
++      {error && <div className="alert alert-error">{error}</div>}
++      {mensaje && <div className="alert alert-success">{mensaje}</div>}
++
++      <form className="panel" onSubmit={guardarRonda}>
++        <div className="panel-title">
++          <div>
++            <div className="eyebrow">{editandoRonda ? 'EDITAR' : 'NUEVA'}</div>
++            <h2>{editandoRonda ? 'Editar ronda' : 'Crear ronda'}</h2>
++          </div>
++          {editandoRonda && (
++            <button type="button" className="btn btn-light" onClick={nuevaRonda}>
++              Cancelar
++            </button>
++          )}
++        </div>
++
++        <div className="form-grid">
++          <label>
++            Servicio / Puesto
++            <select
++              value={formRonda.servicio_id}
++              onChange={(e) => setFormRonda({ ...formRonda, servicio_id: e.target.value })}
++              required
++            >
++              <option value="">Seleccionar servicio</option>
++              {serviciosActivos.map((s) => (
++                <option key={s.id} value={s.id}>
++                  {s.cliente} — {s.nombre}
++                </option>
++              ))}
++            </select>
++          </label>
++
++          <label>
++            Nombre de la ronda
++            <input
++              value={formRonda.nombre}
++              onChange={(e) => setFormRonda({ ...formRonda, nombre: e.target.value })}
++              placeholder="Ej. Ronda perimetral nocturna"
++              required
++            />
++          </label>
++        </div>
++
++        <label>
++          Descripción
++          <textarea
++            value={formRonda.descripcion}
++            onChange={(e) => setFormRonda({ ...formRonda, descripcion: e.target.value })}
++            placeholder="Objetivo, frecuencia o indicaciones generales de la ronda..."
++          />
++        </label>
++
++        <div className="round-checks">
++          <label className="check-row">
++            <input
++              type="checkbox"
++              checked={formRonda.orden_obligatorio}
++              onChange={(e) => setFormRonda({ ...formRonda, orden_obligatorio: e.target.checked })}
++            />
++            <span>
++              <strong>Orden obligatorio</strong>
++              <small>El guardia debe escanear los puntos en la secuencia definida.</small>
++            </span>
++          </label>
++
++          <label className="check-row">
++            <input
++              type="checkbox"
++              checked={formRonda.activa}
++              onChange={(e) => setFormRonda({ ...formRonda, activa: e.target.checked })}
++            />
++            <span>
++              <strong>Ronda activa</strong>
++              <small>Disponible para los guardias asignados al servicio.</small>
++            </span>
++          </label>
++        </div>
++
++        <button className="btn btn-primary" disabled={guardando}>
++          {guardando ? 'Guardando...' : editandoRonda ? 'Guardar cambios' : 'Crear ronda'}
++        </button>
++      </form>
++
++      <section className="panel">
++        <div className="panel-title">
++          <div>
++            <div className="eyebrow">CONFIGURACIÓN</div>
++            <h2>{rondas.length} rondas</h2>
++          </div>
++        </div>
++
++        <div className="round-list">
++          {rondas.map((ronda) => (
++            <article
++              className={`round-card ${rondaSeleccionada?.id === ronda.id ? 'selected' : ''}`}
++              key={ronda.id}
++            >
++              <div>
++                <div className="round-card-title">
++                  <strong>{ronda.nombre}</strong>
++                  <span className={`pill ${ronda.activa ? 'pill-ok' : ''}`}>
++                    {ronda.activa ? 'Activa' : 'Inactiva'}
++                  </span>
++                </div>
++                <span>{ronda.cliente} · {ronda.servicio}</span>
++                <small>
++                  {ronda.puntos_activos} puntos activos · {ronda.orden_obligatorio ? 'orden obligatorio' : 'orden libre'}
++                </small>
++              </div>
++
++              <div className="round-card-actions">
++                <button className="btn btn-light" onClick={() => seleccionarRonda(ronda)}>
++                  Puntos QR
++                </button>
++                <button className="btn btn-light" onClick={() => editarRonda(ronda)}>
++                  Editar
++                </button>
++              </div>
++            </article>
++          ))}
++
++          {rondas.length === 0 && <p className="muted">Todavía no hay rondas configuradas.</p>}
++        </div>
++      </section>
++
++      {rondaSeleccionada && (
++        <>
++          <form className="panel" onSubmit={guardarPunto}>
++            <div className="panel-title">
++              <div>
++                <div className="eyebrow">PUNTOS DE CONTROL</div>
++                <h2>{rondaSeleccionada.nombre}</h2>
++                <p>{rondaSeleccionada.cliente} · {rondaSeleccionada.servicio}</p>
++              </div>
++              <button type="button" className="btn btn-light" onClick={nuevoPunto}>
++                + Nuevo punto
++              </button>
++            </div>
++
++            <div className="form-grid">
++              <label>
++                Nombre del punto
++                <input
++                  value={formPunto.nombre}
++                  onChange={(e) => setFormPunto({ ...formPunto, nombre: e.target.value })}
++                  placeholder="Ej. Acceso principal"
++                  required
++                />
++              </label>
++
++              <label>
++                Orden
++                <input
++                  type="number"
++                  min="1"
++                  value={formPunto.orden}
++                  onChange={(e) => setFormPunto({ ...formPunto, orden: e.target.value })}
++                  required
++                />
++              </label>
++
++              <label>
++                Latitud (opcional)
++                <input
++                  value={formPunto.latitud}
++                  onChange={(e) => setFormPunto({ ...formPunto, latitud: e.target.value })}
++                  placeholder="-34.90..."
++                />
++              </label>
++
++              <label>
++                Longitud (opcional)
++                <input
++                  value={formPunto.longitud}
++                  onChange={(e) => setFormPunto({ ...formPunto, longitud: e.target.value })}
++                  placeholder="-56.19..."
++                />
++              </label>
++
++              <label>
++                Radio GPS
++                <input
++                  type="number"
++                  min="10"
++                  max="1000"
++                  value={formPunto.radio_metros}
++                  onChange={(e) => setFormPunto({ ...formPunto, radio_metros: e.target.value })}
++                  required
++                />
++              </label>
++            </div>
++
++            <button type="button" className="btn btn-light" onClick={usarGpsServicio}>
++              Usar GPS del servicio
++            </button>
++
++            <label className="round-point-description">
++              Indicación del punto
++              <textarea
++                value={formPunto.descripcion}
++                onChange={(e) => setFormPunto({ ...formPunto, descripcion: e.target.value })}
++                placeholder="Ej. Verificar portón, candado e iluminación."
++              />
++            </label>
++
++            <label className="check-row">
++              <input
++                type="checkbox"
++                checked={formPunto.activo}
++                onChange={(e) => setFormPunto({ ...formPunto, activo: e.target.checked })}
++              />
++              <span>
++                <strong>Punto activo</strong>
++                <small>Será obligatorio dentro de la ronda.</small>
++              </span>
++            </label>
++
++            <button className="btn btn-primary" disabled={guardando}>
++              {guardando ? 'Guardando...' : editandoPunto ? 'Guardar punto' : 'Crear punto QR'}
++            </button>
++          </form>
++
++          <section className="panel">
++            <div className="panel-title">
++              <div>
++                <div className="eyebrow">QR PARA INSTALAR</div>
++                <h2>{puntos.length} puntos</h2>
++              </div>
++              <span className="muted">Imprimí cada QR y colocalo físicamente en el punto correspondiente.</span>
++            </div>
++
++            <div className="qr-grid">
++              {puntos.map((punto) => (
++                <article className="qr-card" key={punto.id}>
++                  <div className="qr-order">{punto.orden}</div>
++                  {qrUrls[punto.id] && (
++                    <img src={qrUrls[punto.id]} alt={`QR ${punto.nombre}`} />
++                  )}
++                  <strong>{punto.nombre}</strong>
++                  <span>{punto.descripcion || 'Sin indicación adicional'}</span>
++                  <small>
++                    {punto.latitud && punto.longitud
++                      ? `GPS activo · radio ${punto.radio_metros} m`
++                      : 'QR sin validación GPS'}
++                  </small>
++
++                  <div className="qr-card-actions">
++                    <button className="btn btn-light" onClick={() => editarPunto(punto)}>
++                      Editar
++                    </button>
++                    <button className="btn btn-outline" onClick={() => imprimirQr(punto)}>
++                      Imprimir QR
++                    </button>
++                  </div>
++                </article>
++              ))}
++
++              {puntos.length === 0 && (
++                <p className="muted">Creá el primer punto para generar su código QR.</p>
++              )}
++            </div>
++          </section>
++        </>
++      )}
++
++      <section className="panel">
++        <div className="panel-title">
++          <div>
++            <div className="eyebrow">SEGUIMIENTO</div>
++            <h2>Rondas de los últimos 7 días</h2>
++          </div>
++        </div>
++
++        <div className="round-execution-list">
++          {ejecuciones.map((e) => (
++            <article className="round-execution-card" key={e.id}>
++              <div>
++                <strong>{e.ronda}</strong>
++                <span>{e.cliente} · {e.servicio}</span>
++                <small>{e.guardia} · {new Date(e.started_at).toLocaleString('es-UY')}</small>
++              </div>
++
++              <div className="round-progress">
++                <strong>{e.puntos_realizados}/{e.total_puntos}</strong>
++                <span>puntos</span>
++              </div>
++
++              <div>
++                <span className={`pill round-status-${e.estado}`}>
++                  {e.estado === 'completada' ? 'Completada' : e.estado === 'en_curso' ? 'En curso' : 'Cancelada'}
++                </span>
++                <small>{duracion(e.duracion_segundos)}</small>
++              </div>
++
++              <button className="btn btn-light" onClick={() => verDetalle(e)}>
++                Ver detalle
++              </button>
++            </article>
++          ))}
++
++          {ejecuciones.length === 0 && (
++            <p className="muted">Todavía no hay rondas ejecutadas en este período.</p>
++          )}
++        </div>
++      </section>
++
++      {detalle && (
++        <section className="panel round-detail-panel">
++          <div className="panel-title">
++            <div>
++              <div className="eyebrow">DETALLE DE RONDA</div>
++              <h2>{detalle.ronda}</h2>
++              <p>{detalle.guardia} · {detalle.servicio}</p>
++            </div>
++            <button className="btn btn-light" onClick={() => setDetalle(null)}>
++              Cerrar
++            </button>
++          </div>
++
++          <div className="round-detail-points">
++            {detalle.puntos.map((punto) => (
++              <article key={punto.id}>
++                <span className={`round-point-state ${punto.leido_at ? 'done' : ''}`}>
++                  {punto.leido_at ? '✓' : punto.orden}
++                </span>
++                <div>
++                  <strong>{punto.orden}. {punto.nombre}</strong>
++                  <small>
++                    {punto.leido_at
++                      ? new Date(punto.leido_at).toLocaleString('es-UY')
++                      : 'No registrado'}
++                  </small>
++                </div>
++                {punto.distancia_punto_metros != null && (
++                  <span className="pill pill-ok">
++                    {Math.round(Number(punto.distancia_punto_metros))} m
++                  </span>
++                )}
++              </article>
++            ))}
++          </div>
++        </section>
++      )}
++    </AppShell>
++  );
++}

@@ -10,7 +10,8 @@
     "check": "node --check src/server.js",
     "migrate:personal": "node src/seed/migratePersonal.js",
     "migrate:clientes": "node src/seed/migrateClientes.js",
-    "migrate:incidencias": "node src/seed/migrateIncidencias.js"
+    "migrate:incidencias": "node src/seed/migrateIncidencias.js",
+    "migrate:rondas": "node src/seed/migrateRondas.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

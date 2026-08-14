@@ -170,5 +170,58 @@ export const api = {
       body: JSON.stringify(payload)
     }),
 
+  rondas: () => request('/rondas'),
+
+  crearRonda: (payload) =>
+    request('/rondas', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  actualizarRonda: (id, payload) =>
+    request(`/rondas/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    }),
+
+  puntosRonda: (rondaId) => request(`/rondas/${rondaId}/puntos`),
+
+  crearPuntoRonda: (payload) =>
+    request('/rondas/puntos', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  actualizarPuntoRonda: (id, payload) =>
+    request(`/rondas/puntos/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    }),
+
+  rondasGuardia: () => request('/rondas/guardia/disponibles'),
+
+  ejecucionRondaActual: () => request('/rondas/guardia/ejecucion-actual'),
+
+  iniciarRonda: (rondaId) =>
+    request(`/rondas/guardia/${rondaId}/iniciar`, {
+      method: 'POST'
+    }),
+
+  escanearPuntoRonda: (payload) =>
+    request('/rondas/guardia/escanear', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }),
+
+  ejecucionesRonda: (desde, hasta) => {
+    const params = new URLSearchParams();
+    if (desde) params.set('desde', desde);
+    if (hasta) params.set('hasta', hasta);
+    const query = params.toString();
+    return request(`/rondas/ejecuciones${query ? `?${query}` : ''}`);
+  },
+
+  detalleEjecucionRonda: (id) => request(`/rondas/ejecuciones/${id}`),
+
   archivoUrl
 };

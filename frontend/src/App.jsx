@@ -11,6 +11,8 @@ import Turnos from './pages/Turnos';
 import Asignaciones from './pages/Asignaciones';
 import Incidencias from './pages/Incidencias';
 import GuardiaNovedades from './pages/GuardiaNovedades';
+import Rondas from './pages/Rondas';
+import GuardiaRondas from './pages/GuardiaRondas';
 
 function HomeRedirect() {
   const { usuario } = useAuth();
@@ -62,6 +64,15 @@ export default function App() {
       />
 
       <Route
+        path="/admin/rondas"
+        element={
+          <ProtectedRoute roles={['admin', 'supervisor']}>
+            <Rondas />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
         path="/admin/turnos"
         element={
           <ProtectedRoute roles={['admin', 'supervisor']}>
@@ -86,6 +97,15 @@ export default function App() {
         element={
           <ProtectedRoute roles={['admin', 'supervisor']}>
             <Incidencias />
+          </ProtectedRoute>
+        }
+      />
+
+      <Route
+        path="/guardia/rondas"
+        element={
+          <ProtectedRoute roles={['guardia']}>
+            <GuardiaRondas />
           </ProtectedRoute>
         }
       />

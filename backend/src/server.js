@@ -18,6 +18,7 @@ const clientesRoutes = require('./routes/clientesRoutes');
 const turnosRoutes = require('./routes/turnosRoutes');
 const asignacionesRoutes = require('./routes/asignacionesRoutes');
 const incidenciasRoutes = require('./routes/incidenciasRoutes');
+const rondasRoutes = require('./routes/rondasRoutes');
 
 const app = express();
 const PORT = Number(process.env.PORT || 4400);
@@ -67,6 +68,7 @@ app.use('/api/clientes', clientesRoutes);
 app.use('/api/turnos', turnosRoutes);
 app.use('/api/asignaciones', asignacionesRoutes);
 app.use('/api/incidencias', incidenciasRoutes);
+app.use('/api/rondas', rondasRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ error: 'Ruta no encontrada' });

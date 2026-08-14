@@ -29,11 +29,13 @@ export default function AppShell({ children }) {
           <NavLink to="/admin/servicios">Servicios</NavLink>
           <NavLink to="/admin/turnos">Turnos</NavLink>
           <NavLink to="/admin/asignaciones">Asignaciones</NavLink>
+          <NavLink to="/admin/rondas">Rondas</NavLink>
           <NavLink to="/admin/incidencias">Novedades</NavLink>
         </nav>
       ) : (
         <nav className="admin-nav">
           <NavLink to="/guardia">Mi servicio</NavLink>
+          <NavLink to="/guardia/rondas">Rondas</NavLink>
           <NavLink to="/guardia/novedades">Novedades</NavLink>
         </nav>
       )}

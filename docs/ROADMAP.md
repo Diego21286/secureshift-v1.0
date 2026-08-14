@@ -29,3 +29,5 @@
 - Dashboard avanzado.
 
 - Novedades e incidencias con GPS, foto y flujo de revisión. ✅
+
+- Rondas operativas con puntos QR, escaneo por cámara, GPS y seguimiento. ✅
